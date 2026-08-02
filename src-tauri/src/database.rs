@@ -1,0 +1,622 @@
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use chrono::Utc;
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TagEvent {
+    pub id: String,
+    pub project_id: String,
+    pub code: String,
+    pub label: String,
+    pub color: String,
+    pub mode: String,
+    pub start_time: f64,
+    pub end_time: f64,
+    pub created_at: String,
+    #[serde(default)]
+    pub detalle_values: Option<String>,
+    #[serde(default)]
+    pub flagged: Option<bool>,
+    #[serde(default)]
+    pub comment: Option<String>,
+    #[serde(default)]
+    pub start_action: Option<String>,
+    #[serde(default)]
+    pub start_detalles: Option<String>,
+    #[serde(default)]
+    pub end_action: Option<String>,
+    #[serde(default)]
+    pub end_detalles: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct TagButton {
+    pub id: String,
+    pub botonera_id: String,
+    pub code: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub accion: Option<String>,
+    pub color: String,
+    pub mode: String,
+    pub pre_seconds: f64,
+    pub post_seconds: f64,
+    pub atajo: String,
+    pub links: String,
+    #[serde(default)]
+    pub detalles: String,
+    #[serde(default)]
+    pub detalle_mode: String,
+    #[serde(default)]
+    pub detalle_order: Option<String>,
+    #[serde(default)]
+    pub detalle_zone_names: String,
+    #[serde(default)]
+    pub detalle_atajos: String,
+    #[serde(default = "one_f64")]
+    pub width: f64,
+    #[serde(default = "one_f64")]
+    pub height: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default)]
+    pub sort_order: Option<i64>,
+}
+
+fn one_f64() -> f64 { 1.0 }
+
+fn is_valid_json_array(s: &str) -> bool {
+    serde_json::from_str::<Vec<serde_json::Value>>(s).is_ok()
+}
+
+fn apply_pragmas(conn: &Connection) -> Result<(), rusqlite::Error> {
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA busy_timeout=5000;
+         PRAGMA synchronous=FULL;
+         PRAGMA foreign_keys=ON;",
+    )?;
+    Ok(())
+}
+
+fn integrity_ok(conn: &Connection) -> bool {
+    conn.query_row("PRAGMA integrity_check", [], |r| r.get::<_, String>(0))
+        .map(|res| res.trim().to_lowercase() == "ok")
+        .unwrap_or(false)
+}
+
+fn copy_db(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst).map(|_| ())
+}
+
+fn restore_from_backup(db_path: &Path, backup_path: &Path) -> bool {
+    if !backup_path.exists() { return false }
+    copy_db(backup_path, db_path).is_ok()
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct DetalleDef {
+    pub id: String,
+    pub botonera_id: String,
+    pub name: String,
+    pub options: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Botonera {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Project {
+    pub id: String,
+    pub name: String,
+    pub video_path: String,
+    pub created_at: String,
+    pub season: Option<String>,
+    pub comments: Option<String>,
+    pub botonera_id: Option<String>,
+}
+
+pub struct Database {
+    pub conn: Mutex<Connection>,
+}
+
+impl Database {
+    pub fn new(app_dir: PathBuf) -> Result<Self, String> {
+        std::fs::create_dir_all(&app_dir).map_err(|e| e.to_string())?;
+        let db_path = app_dir.join("scua.db");
+        let backup_path = app_dir.join("scua.backup.db");
+
+        let mut conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+        apply_pragmas(&conn).map_err(|e| e.to_string())?;
+
+        if !integrity_ok(&conn) {
+            drop(conn);
+            if restore_from_backup(&db_path, &backup_path) {
+                conn = Connection::open(&db_path).map_err(|e| e.to_string())?;
+                apply_pragmas(&conn).map_err(|e| e.to_string())?;
+            } else {
+                return Err(format!(
+                    "La base de datos está corrupta y no se pudo restaurar desde el respaldo ({}).",
+                    db_path.display()
+                ));
+            }
+        }
+
+        let db = Database { conn: Mutex::new(conn) };
+        db.initialize().map_err(|e| e.to_string())?;
+
+        // Refresh the backup copy after a successful startup + migration
+        {
+            let conn = db.conn.lock().unwrap();
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+            let _ = copy_db(&db_path, &backup_path);
+        }
+
+        Ok(db)
+    }
+
+    fn initialize(&self) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                video_path TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                season TEXT,
+                comments TEXT,
+                botonera_id TEXT
+            );
+            CREATE TABLE IF NOT EXISTS tag_buttons (
+                id TEXT PRIMARY KEY,
+                code TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                accion TEXT DEFAULT '',
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                mode TEXT NOT NULL DEFAULT 'auto',
+                pre_seconds REAL NOT NULL DEFAULT 3.0,
+                post_seconds REAL NOT NULL DEFAULT 1.0,
+                atajo TEXT NOT NULL DEFAULT '',
+                links TEXT NOT NULL DEFAULT '[]',
+                botonera_id TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS tag_events (
+                id TEXT PRIMARY KEY,
+                project_id TEXT NOT NULL,
+                code TEXT NOT NULL,
+                label TEXT NOT NULL,
+                color TEXT NOT NULL DEFAULT '#3b82f6',
+                mode TEXT NOT NULL DEFAULT 'auto',
+                start_time REAL NOT NULL,
+                end_time REAL NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (project_id) REFERENCES projects(id)
+            );
+            CREATE TABLE IF NOT EXISTS drawings (
+                project_id TEXT PRIMARY KEY,
+                strokes_json TEXT NOT NULL DEFAULT '[]',
+                FOREIGN KEY (project_id) REFERENCES projects(id)
+            );
+            CREATE TABLE IF NOT EXISTS botoneras (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS detalle_defs (
+                id TEXT PRIMARY KEY,
+                botonera_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                options TEXT NOT NULL DEFAULT '[]'
+            );
+        ")?;
+        // Migrate legacy column names (subtag→detalle, hotkey→atajo) in existing DBs
+        Self::rename_column(&conn, "tag_buttons", "hotkey", "atajo")?;
+        Self::rename_column(&conn, "tag_buttons", "subtags", "detalles")?;
+        Self::rename_column(&conn, "tag_buttons", "subtag_mode", "detalle_mode")?;
+        Self::rename_column(&conn, "tag_buttons", "subtag_order", "detalle_order")?;
+        Self::rename_column(&conn, "tag_buttons", "subtag_zone_names", "detalle_zone_names")?;
+        Self::rename_column(&conn, "tag_buttons", "subtag_hotkeys", "detalle_atajos")?;
+        Self::rename_column(&conn, "tag_events", "subtag_values", "detalle_values")?;
+        Self::rename_column(&conn, "tag_events", "start_subtags", "start_detalles")?;
+        Self::rename_column(&conn, "tag_events", "end_subtags", "end_detalles")?;
+        Self::rename_table(&conn, "subtag_defs", "detalle_defs")?;
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN mode TEXT NOT NULL DEFAULT 'auto'", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN mode TEXT NOT NULL DEFAULT 'auto'", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN links TEXT NOT NULL DEFAULT '[]'", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN botonera_id TEXT NOT NULL DEFAULT ''", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN label TEXT NOT NULL DEFAULT ''", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN width REAL NOT NULL DEFAULT 1.0", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN height REAL NOT NULL DEFAULT 1.0", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN x REAL NOT NULL DEFAULT 0.0", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN y REAL NOT NULL DEFAULT 0.0", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalles TEXT NOT NULL DEFAULT '[]'", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_mode TEXT NOT NULL DEFAULT 'none'", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_order TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_zone_names TEXT NOT NULL DEFAULT '{}'", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN sort_order INTEGER", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN divider INTEGER", []).ok();
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN accion TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN detalle_values TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN flagged INTEGER", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN comment TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN start_action TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN start_detalles TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN end_action TEXT", []).ok();
+        conn.execute("ALTER TABLE tag_events ADD COLUMN end_detalles TEXT", []).ok();
+
+        // Recreate tag_buttons without UNIQUE constraint on code if it exists
+        let has_unique: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE sql LIKE '%UNIQUE%' AND name = 'tag_buttons'",
+            [], |row| row.get(0)
+        ).unwrap_or(0);
+        if has_unique > 0 {
+            conn.execute_batch("
+                CREATE TABLE tag_buttons_v2 (
+                    id TEXT PRIMARY KEY,
+                    code TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    accion TEXT DEFAULT '',
+                    color TEXT NOT NULL DEFAULT '#3b82f6',
+                    mode TEXT NOT NULL DEFAULT 'auto',
+                    pre_seconds REAL NOT NULL DEFAULT 3.0,
+                    post_seconds REAL NOT NULL DEFAULT 1.0,
+                    atajo TEXT NOT NULL DEFAULT '',
+                    links TEXT NOT NULL DEFAULT '[]',
+                    botonera_id TEXT NOT NULL DEFAULT '',
+                    detalles TEXT NOT NULL DEFAULT '[]',
+                    width REAL NOT NULL DEFAULT 1.0,
+                    height REAL NOT NULL DEFAULT 1.0,
+                    x REAL NOT NULL DEFAULT 0.0,
+                    y REAL NOT NULL DEFAULT 0.0,
+                    sort_order INTEGER,
+                    divider INTEGER,
+                    detalle_mode TEXT NOT NULL DEFAULT 'none',
+                    detalle_order TEXT,
+                    detalle_zone_names TEXT NOT NULL DEFAULT '{}'
+                );
+                INSERT INTO tag_buttons_v2 SELECT id, code, COALESCE(label, ''), NULLIF(accion, ''), color, COALESCE(mode, 'auto'), pre_seconds, post_seconds, atajo, COALESCE(links, '[]'), COALESCE(botonera_id, ''), COALESCE(detalles, '[]'), COALESCE(width, 1.0), COALESCE(height, 1.0), COALESCE(x, 0.0), COALESCE(y, 0.0), NULL, NULL, COALESCE(detalle_mode, 'none'), detalle_order, COALESCE(detalle_zone_names, '{}') FROM tag_buttons;
+                DROP TABLE tag_buttons;
+                ALTER TABLE tag_buttons_v2 RENAME TO tag_buttons;
+            ")?;
+        }
+
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN season TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN comments TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN botonera_id TEXT", []);
+
+        conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_atajos TEXT NOT NULL DEFAULT '{}'", []).ok();
+
+        let default_id = "bot-default";
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM botoneras", [], |row| row.get(0))?;
+        if count == 0 {
+            conn.execute(
+                "INSERT OR IGNORE INTO botoneras (id, name, created_at) VALUES (?1, ?2, ?3)",
+                params![default_id, "Por defecto", Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string()],
+            )?;
+            conn.execute("UPDATE tag_buttons SET botonera_id = ?1 WHERE botonera_id = '' OR botonera_id IS NULL", params![default_id])?;
+        }
+
+        // Normalize legacy JSON array fields: empty or invalid values become '[]'
+        {
+            let mut stmt = conn.prepare("SELECT id, links, detalles, detalle_mode, detalle_zone_names FROM tag_buttons")?;
+            let rows: Vec<(String, String, String, Option<String>, String)> = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)))?
+                .collect::<Result<_, _>>()?;
+            drop(stmt);
+            for (id, links, detalles, detalle_mode, detalle_zone_names) in rows {
+                let new_links = if is_valid_json_array(&links) { links.clone() } else { "[]".to_string() };
+                let new_detalles = if is_valid_json_array(&detalles) { detalles.clone() } else { "[]".to_string() };
+                let mode = detalle_mode.unwrap_or_default();
+                let new_mode = if mode == "zones" || mode == "none" { mode.clone() } else { "none".to_string() };
+                let new_zone_names = if serde_json::from_str::<serde_json::Value>(&detalle_zone_names).map(|v| v.is_object()).unwrap_or(false) { detalle_zone_names.clone() } else { "{}".to_string() };
+                if new_links != links || new_detalles != detalles || new_mode != mode || new_zone_names != detalle_zone_names {
+                    conn.execute(
+                        "UPDATE tag_buttons SET links = ?1, detalles = ?2, detalle_mode = ?3, detalle_zone_names = ?4 WHERE id = ?5",
+                        params![new_links, new_detalles, new_mode, new_zone_names, id],
+                    )?;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn column_exists(conn: &Connection, table: &str, column: &str) -> bool {
+        conn.prepare(&format!("PRAGMA table_info({})", table))
+            .and_then(|mut stmt| {
+                let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+                Ok(rows.filter_map(|r| r.ok()).any(|name| name == column))
+            })
+            .unwrap_or(false)
+    }
+
+    fn table_exists(conn: &Connection, table: &str) -> bool {
+        conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+        > 0
+    }
+
+    fn rename_column(conn: &Connection, table: &str, from: &str, to: &str) -> Result<(), rusqlite::Error> {
+        if Self::column_exists(conn, table, from) && !Self::column_exists(conn, table, to) {
+            conn.execute_batch(&format!("ALTER TABLE {} RENAME COLUMN {} TO {}", table, from, to))?;
+        }
+        Ok(())
+    }
+
+    fn rename_table(conn: &Connection, from: &str, to: &str) -> Result<(), rusqlite::Error> {
+        if Self::table_exists(conn, from) {
+            if Self::table_exists(conn, to) {
+                conn.execute_batch(&format!("DROP TABLE {}", to))?;
+            }
+            conn.execute_batch(&format!("ALTER TABLE {} RENAME TO {}", from, to))?;
+        }
+        Ok(())
+    }
+
+    pub fn create_project(&self, project: &Project) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO projects (id, name, video_path, created_at, season, comments, botonera_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![project.id, project.name, project.video_path, project.created_at, project.season, project.comments, project.botonera_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_projects(&self) -> Result<Vec<Project>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id FROM projects ORDER BY created_at DESC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                video_path: row.get(2)?,
+                created_at: row.get(3)?,
+                season: row.get(4)?,
+                comments: row.get(5)?,
+                botonera_id: row.get(6)?,
+            })
+        })?;
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row?);
+        }
+        Ok(projects)
+    }
+
+    pub fn add_event(&self, event: &TagEvent) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO tag_events (id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            params![event.id, event.project_id, event.code, event.label, event.color, event.mode, event.start_time, event.end_time, event.created_at, event.detalle_values, event.flagged, event.comment, event.start_action, event.start_detalles, event.end_action, event.end_detalles],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_events(&self, project_id: &str) -> Result<Vec<TagEvent>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles FROM tag_events WHERE project_id = ?1 ORDER BY start_time ASC"
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok(TagEvent {
+                id: row.get(0)?,
+                project_id: row.get(1)?,
+                code: row.get(2)?,
+                label: row.get(3)?,
+                color: row.get(4)?,
+                mode: row.get(5)?,
+                start_time: row.get(6)?,
+                end_time: row.get(7)?,
+                created_at: row.get(8)?,
+                detalle_values: row.get(9)?,
+                flagged: row.get(10)?,
+                comment: row.get(11)?,
+                start_action: row.get(12)?,
+                start_detalles: row.get(13)?,
+                end_action: row.get(14)?,
+                end_detalles: row.get(15)?,
+            })
+        })?;
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    }
+
+    pub fn delete_event(&self, event_id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM tag_events WHERE id = ?1", params![event_id])?;
+        Ok(())
+    }
+
+    pub fn save_buttons(&self, botonera_id: &str, buttons: &[TagButton]) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM tag_buttons WHERE botonera_id = ?1", params![botonera_id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO tag_buttons (id, botonera_id, code, label, accion, color, mode, pre_seconds, post_seconds, atajo, links, detalles, detalle_mode, detalle_order, detalle_zone_names, detalle_atajos, width, height, x, y, sort_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+            )?;
+            for (i, btn) in buttons.iter().enumerate() {
+                stmt.execute(params![btn.id, botonera_id, btn.code, btn.label, btn.accion, btn.color, btn.mode, btn.pre_seconds, btn.post_seconds, btn.atajo, btn.links, btn.detalles, btn.detalle_mode, btn.detalle_order, btn.detalle_zone_names, btn.detalle_atajos, btn.width, btn.height, btn.x, btn.y, i as i64])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_buttons(&self, botonera_id: &str) -> Result<Vec<TagButton>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, botonera_id, code, label, accion, color, mode, pre_seconds, post_seconds, atajo, links, detalles, detalle_mode, detalle_order, detalle_zone_names, detalle_atajos, width, height, x, y, sort_order FROM tag_buttons WHERE botonera_id = ?1 ORDER BY sort_order ASC")?;
+        let rows = stmt.query_map(params![botonera_id], |row| {
+            Ok(TagButton {
+                id: row.get(0)?,
+                botonera_id: row.get(1)?,
+                code: row.get(2)?,
+                label: row.get(3)?,
+                accion: row.get(4)?,
+                color: row.get(5)?,
+                mode: row.get(6)?,
+                pre_seconds: row.get(7)?,
+                post_seconds: row.get(8)?,
+                atajo: row.get(9)?,
+                links: row.get(10)?,
+                detalles: row.get(11)?,
+                detalle_mode: row.get(12)?,
+                detalle_order: row.get(13)?,
+                detalle_zone_names: row.get(14)?,
+                detalle_atajos: row.get(15)?,
+                width: row.get(16)?,
+                height: row.get(17)?,
+                x: row.get(18)?,
+                y: row.get(19)?,
+                sort_order: row.get(20)?,
+            })
+        })?;
+        let mut buttons = Vec::new();
+        for row in rows {
+            buttons.push(row?);
+        }
+        Ok(buttons)
+    }
+
+    pub fn create_botonera(&self, name: &str) -> Result<Botonera, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id = format!("bot-{}", uuid::Uuid::new_v4());
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        conn.execute(
+            "INSERT INTO botoneras (id, name, created_at) VALUES (?1, ?2, ?3)",
+            params![id, name, now],
+        )?;
+        Ok(Botonera { id, name: name.to_string(), created_at: now })
+    }
+
+    pub fn get_botoneras(&self) -> Result<Vec<Botonera>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, created_at FROM botoneras ORDER BY created_at ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Botonera {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn delete_botonera(&self, botonera_id: &str) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM tag_buttons WHERE botonera_id = ?1", params![botonera_id])?;
+        tx.execute("DELETE FROM detalle_defs WHERE botonera_id = ?1", params![botonera_id])?;
+        tx.execute("DELETE FROM botoneras WHERE id = ?1", params![botonera_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_detalle_defs(&self, botonera_id: &str, defs: &[DetalleDef]) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM detalle_defs WHERE botonera_id = ?1", params![botonera_id])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO detalle_defs (id, botonera_id, name, options) VALUES (?1, ?2, ?3, ?4)"
+            )?;
+            for d in defs {
+                stmt.execute(params![d.id, botonera_id, d.name, d.options])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn get_detalle_defs(&self, botonera_id: &str) -> Result<Vec<DetalleDef>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, botonera_id, name, options FROM detalle_defs WHERE botonera_id = ?1 ORDER BY name ASC")?;
+        let rows = stmt.query_map(params![botonera_id], |row| {
+            Ok(DetalleDef {
+                id: row.get(0)?,
+                botonera_id: row.get(1)?,
+                name: row.get(2)?,
+                options: row.get(3)?,
+            })
+        })?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn rename_botonera(&self, botonera_id: &str, name: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE botoneras SET name = ?1 WHERE id = ?2", params![name, botonera_id])?;
+        Ok(())
+    }
+
+    pub fn get_default_botonera_id(&self) -> Result<String, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let id: String = conn.query_row(
+            "SELECT id FROM botoneras ORDER BY created_at ASC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn save_drawing(&self, project_id: &str, strokes_json: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO drawings (project_id, strokes_json) VALUES (?1, ?2)",
+            params![project_id, strokes_json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_drawing(&self, project_id: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT strokes_json FROM drawings WHERE project_id = ?1")?;
+        let mut rows = stmt.query_map(params![project_id], |row| row.get::<_, String>(0))?;
+        match rows.next() {
+            Some(Ok(json)) => Ok(Some(json)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM tag_events WHERE project_id = ?1", params![project_id])?;
+        tx.execute("DELETE FROM drawings WHERE project_id = ?1", params![project_id])?;
+        tx.execute("DELETE FROM projects WHERE id = ?1", params![project_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn update_project(&self, project: &Project) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE projects SET name = ?1, video_path = ?2, season = ?3, comments = ?4, botonera_id = ?5 WHERE id = ?6",
+            params![project.name, project.video_path, project.season, project.comments, project.botonera_id, project.id],
+        )?;
+        Ok(())
+    }
+}

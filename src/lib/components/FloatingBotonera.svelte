@@ -1,0 +1,155 @@
+<script lang="ts">
+  import { onMount, onDestroy } from 'svelte'
+  import { listen, emit } from '@tauri-apps/api/event'
+  import { invoke } from '@tauri-apps/api/core'
+  import type { TagButton, DetalleDef } from '../types'
+  import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+  import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
+  import ZonedButton from './ZonedButton.svelte'
+
+  const CELL = 80
+
+  let buttons = $state<TagButton[]>([])
+  let detalleDefs = $state<DetalleDef[]>([])
+  let contentW = $state(640)
+  let contentH = $state(400)
+  let winW = $state(800)
+  let winH = $state(600)
+  let activeRecordings = $state<Map<string, number>>(new Map())
+  let containerEl = $state<HTMLDivElement | null>(null)
+  let scaleX = $derived(contentW > 0 ? winW / contentW : 1)
+  let scaleY = $derived(contentH > 0 ? winH / contentH : 1)
+
+  let unlisteners: Array<() => void> = []
+
+  function computeContentDims() {
+    let maxX = 0, maxY = 0
+    for (const b of buttons) {
+      const bw = (b.width ?? 1) * CELL
+      const bh = (b.height ?? 1) * CELL
+      const bx = (b.x ?? 0) * CELL
+      const by = (b.y ?? 0) * CELL
+      maxX = Math.max(maxX, bx + bw)
+      maxY = Math.max(maxY, by + bh)
+    }
+    contentW = Math.max(maxX + 20, 200)
+    contentH = Math.max(maxY + 20, 100)
+  }
+
+  async function closeWindow() {
+    const win = getCurrentWebviewWindow()
+    win.close()
+  }
+
+  // Prevent Ctrl-based shortcuts that could reload the page
+  function preventShortcuts(e: KeyboardEvent) {
+    if ((e.ctrlKey || e.metaKey) && ['s', 'r'].includes(e.key.toLowerCase())) {
+      e.preventDefault()
+    }
+    if (e.key === 'F5') {
+      e.preventDefault()
+    }
+  }
+  window.addEventListener('keydown', preventShortcuts)
+  onDestroy(() => { window.removeEventListener('keydown', preventShortcuts) })
+
+  onMount(async () => {
+    const u1 = await listen<{
+      buttons: TagButton[]
+      activeRecordings: Record<string, number>
+    }>('botonera:init', (ev) => {
+      buttons = ev.payload.buttons
+      activeRecordings = new Map(Object.entries(ev.payload.activeRecordings))
+    })
+    unlisteners.push(u1)
+
+    const u2 = await listen<{
+      activeRecordings: Record<string, number>
+    }>('botonera:recording', (ev) => {
+      activeRecordings = new Map(Object.entries(ev.payload.activeRecordings))
+    })
+    unlisteners.push(u2)
+
+    const u3 = await listen<{
+      buttons: TagButton[]
+    }>('botonera:buttons', (ev) => {
+      buttons = ev.payload.buttons
+    })
+    unlisteners.push(u3)
+
+    await emit('botonera:ready')
+
+    // Close when main window requests it
+    const uCloseFloating = await listen('botonera:close-floating', () => {
+      closeWindow()
+    })
+    unlisteners.push(uCloseFloating)
+  })
+
+  onDestroy(() => {
+    for (const u of unlisteners) u()
+  })
+
+  $effect(() => {
+    JSON.stringify(buttons)
+    computeContentDims()
+  })
+
+  $effect(() => {
+    const btns = $currentBotoneraButtons
+    if (btns.length > 0) {
+      buttons = btns
+    }
+  })
+
+  $effect(() => {
+    const id = $selectedBotoneraId
+    if (id) {
+      invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: id }).then(defs => { detalleDefs = defs }).catch(() => { detalleDefs = [] })
+    }
+  })
+
+  $effect(() => {
+    if (!containerEl) return
+    const ro = new ResizeObserver(([entry]) => {
+      const cr = entry.contentRect
+      winW = cr.width
+      winH = cr.height
+    })
+    ro.observe(containerEl)
+    winW = containerEl.clientWidth
+    winH = containerEl.clientHeight
+    return () => ro.disconnect()
+  })
+
+  function isRecording(btn: TagButton): boolean {
+    return activeRecordings.has(btn.code)
+  }
+
+  async function handleTag(btn: TagButton, detalleValues?: Record<string, string>) {
+    await emit('botonera:click', { button: btn, detalle_values: detalleValues })
+  }
+</script>
+
+<div class="w-full h-full bg-surface overflow-hidden relative" bind:this={containerEl}>
+  {#if buttons.length === 0}
+    <div class="flex items-center justify-center h-full text-sm text-content-muted">
+      Sin botones
+    </div>
+  {:else}
+    <div class="relative w-full h-full">
+      {#each buttons as btn (btn.id)}
+        <ZonedButton
+          {btn}
+          {detalleDefs}
+          x={(btn.x ?? 0) * CELL * scaleX}
+          y={(btn.y ?? 0) * CELL * scaleY}
+          w={(btn.width ?? 1) * CELL * scaleX}
+          h={(btn.height ?? 1) * CELL * scaleY}
+          recording={isRecording(btn)}
+          onTag={handleTag}
+        />
+      {/each}
+    </div>
+  {/if}
+</div>

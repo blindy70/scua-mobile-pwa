@@ -1,0 +1,7 @@
+Al abrir la app, independientemente de si se cerró correctamene o no, pregunta si se quiere abrir el último proyecto. Si le doy a cancelar, al entrar a analisis carga directamente el proyecto por el que pregunto.
+Elimina esta pregunta. Y cuando se accede a analisis, debe abrirse sin ningun proyecto cargado.
+Para homogeneizar el idioma, quiero reemplazar los terminos ingleses que se están utilizando ahora. He identificado hotkey y subtag. Cambia en todos los sitios que esté "hotkey" por "atajo".
+Para "subtag", proponme alternativas de nombres, teniendo en cuenta que "etiqueta" ya se usa y que el nombre no debe ser largo.
+Cambia en todos los sitios el numero de versión por 0.1.2
+Si hay alguna duda, hazme las preguntas oportunas para entender lo que estoy pidiendo.
+Realiza los cambios y yo arrancaré el servido en desarollo.

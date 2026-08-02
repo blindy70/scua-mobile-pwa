@@ -1,0 +1,61 @@
+@import "tailwindcss";
+
+@source not "../t.txt";
+@source not "../*.txt";
+@source not "../*.md";
+
+@theme {
+  --color-primary: #A61D21;
+  --color-primary-hover: #C4292E;
+  --color-primary-dark: #8B181C;
+  --color-primary-darker: #7A1418;
+  --color-accent: #F2553B;
+  --color-accent-hover: #D94A33;
+
+  --color-surface: #F9FAFB;
+  --color-surface-alt: #FFFFFF;
+  --color-surface-raised: #F3F4F6;
+  --color-surface-hover: #E5E7EB;
+  --color-surface-video: #000000;
+
+  --color-content: #243343;
+  --color-content-secondary: #374151;
+  --color-content-muted: #6B7280;
+  --color-content-dim: #9CA3AF;
+  --color-content-inverse: #FFFFFF;
+
+  --color-border: #D1D5DB;
+  --color-border-light: #E5E7EB;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: 'Oswald', 'Inter', system-ui, sans-serif;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: var(--color-surface-hover);
+}
+::-webkit-scrollbar-thumb {
+  background: var(--color-content-dim);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--color-content-muted);
+}
+
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  cursor: pointer;
+}
