@@ -8,6 +8,8 @@
   import { videoElement } from '../stores/videoRefStore'
   import { activeEventId } from '../stores/uiStore'
   import { filteredEvents } from '../stores/eventStore'
+  import { hasFullAccess } from '../stores/licenseStore'
+  import { get } from 'svelte/store'
 
   let {
     projectId,
@@ -836,6 +838,7 @@
 
   async function exportCurrentFrame() {
     if (!canvasEl || !videoEl) return
+    if (!get(hasFullAccess)) return
     const path = await save({ filters: [{ name: 'PNG', extensions: ['png'] }] })
     if (!path) return
 
@@ -866,6 +869,7 @@
 
   async function exportVideoWithDrawings() {
     if (!canvasEl || !videoEl) return
+    if (!get(hasFullAccess)) return
     const vp = $videoPath
     if (!vp) return
 

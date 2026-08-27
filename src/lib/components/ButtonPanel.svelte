@@ -1,16 +1,18 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte'
+  import { get } from 'svelte/store'
   import { invoke } from '@tauri-apps/api/core'
   import { emit, listen } from '@tauri-apps/api/event'
   import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { confirm } from '@tauri-apps/plugin-dialog'
   import type { TagButton, TagEvent, Botonera, Project, DetalleDef } from '../types'
-  import { videoPath, currentTime } from '../stores/videoStore'
+  import { videoPath, currentTime, isPlaying } from '../stores/videoStore'
   import { addEvent } from '../stores/eventStore'
   import { currentProject } from '../stores/projectStore'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from '../stores/botoneraStore'
   import { floatingBotoneraOpen } from '../stores/floatingStore'
   import { saveEvent, saveProject } from '../stores/persistence'
+  import { hasFullAccess } from '../stores/licenseStore'
   import { computeZoneGrid, parseZoneNames } from '../utils/detalleZones'
   import VisualButtonEditor from './VisualButtonEditor.svelte'
   import ZonedButton from './ZonedButton.svelte'
@@ -147,6 +149,7 @@
         height: 700,
         decorations: true,
         resizable: true,
+        transparent: true,
       })
       win.once('tauri://created', () => {
         floatingWindow = win
@@ -252,6 +255,7 @@
   async function handleTag(btn: TagButton, detalleValues?: Record<string, string>, fromLink?: boolean, origin?: { action: string; detalles?: Record<string, string> }) {
     const proj = $currentProject
     if (!proj || !$videoPath) return
+    if (!get(hasFullAccess)) return
 
     if (btn.mode === 'manual') {
       const existing = activeRecordings.get(btn.code)
@@ -260,6 +264,7 @@
         const pending = pendingManualDetalles.get(btn.code)
         const recOrigin = manualOrigin.get(btn.code)
         const endOrigin = fromLink ? origin : undefined
+        const startAdj = Math.max(0, existing - btn.pre_seconds)
         const event: TagEvent = {
           id: crypto.randomUUID(),
           project_id: proj.id,
@@ -267,8 +272,8 @@
           label: btn.label || btn.code,
           color: btn.color,
           mode: btn.mode,
-          start_time: existing,
-          end_time: Math.max(existing + 0.5, end),
+          start_time: startAdj,
+          end_time: Math.max(startAdj + 0.5, end + btn.post_seconds),
           created_at: new Date().toISOString(),
           detalle_values: pending ? JSON.stringify(pending) : undefined,
           start_action: recOrigin?.action ?? 'manual',
@@ -296,6 +301,7 @@
         manualOrigin = new Map(manualOrigin)
       }
       if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
@@ -316,6 +322,7 @@
       addEvent(event)
       saveEvent(event)
       if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
@@ -339,6 +346,7 @@
     addEvent(event)
     saveEvent(event)
     if (!fromLink) triggerLinks(btn, detalleValues)
+    if (!get(isPlaying)) isPlaying.set(true)
   }
 
   function triggerLinks(btn: TagButton, detalleValues?: Record<string, string>) {

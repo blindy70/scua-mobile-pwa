@@ -1,25 +1,22 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte'
   import { invoke } from '@tauri-apps/api/core'
+  import { getVersion } from '@tauri-apps/api/app'
   import { open, confirm, save } from '@tauri-apps/plugin-dialog'
   import { emit } from '@tauri-apps/api/event'
   import { get } from 'svelte/store'
   import { getCurrentWebviewWindow, WebviewWindow } from '@tauri-apps/api/webviewWindow'
-  import VisorWindow from './lib/components/VisorWindow.svelte'
-  import EventosWindow from './lib/components/EventosWindow.svelte'
-  import BotoneraWindow from './lib/components/BotoneraWindow.svelte'
-  import PanelControlWindow from './lib/components/PanelControlWindow.svelte'
-  import ExportWindow from './lib/components/ExportWindow.svelte'
+  import type { Component } from 'svelte'
+  import HomeScreen from './lib/components/HomeScreen.svelte'
+  import ProjectManager from './lib/components/ProjectManager.svelte'
+  import ButtonManager from './lib/components/ButtonManager.svelte'
+  import HelpModal from './lib/components/HelpModal.svelte'
   import VideoPlayer from './lib/components/VideoPlayer.svelte'
   import ButtonPanel from './lib/components/ButtonPanel.svelte'
   import Timeline from './lib/components/Timeline.svelte'
   import ExportManager from './lib/components/ExportManager.svelte'
   import DrawingOverlay from './lib/components/DrawingOverlay.svelte'
   import EventListPanel from './lib/components/EventListPanel.svelte'
-  import HomeScreen from './lib/components/HomeScreen.svelte'
-  import ProjectManager from './lib/components/ProjectManager.svelte'
-  import ButtonManager from './lib/components/ButtonManager.svelte'
-  import FloatingBotonera from './lib/components/FloatingBotonera.svelte'
   import logo from './lib/assets/logo CALIDAD.png'
   import type { DrawingStroke } from './lib/types'
   import { videoPath } from './lib/stores/videoStore'
@@ -29,12 +26,32 @@
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from './lib/stores/botoneraStore'
   import { floatingBotoneraOpen } from './lib/stores/floatingStore'
   import { activeEventId, segmentEndTime } from './lib/stores/uiStore'
-  import { setupMainWindowQuitHandler, setupBackgroundFlush, closeWindowMarked } from './lib/stores/windowMonitor'
+  import { setupMainWindowQuitHandler, setupBackgroundFlush, closeWindowMarked, defaultWindowRect } from './lib/stores/windowMonitor'
+  import { layoutProfiles, getProfiles, getProfile, setLastUsedId } from './lib/stores/layoutProfiles'
+  import { EVT_PROJECTS_OPEN } from './lib/stores/syncBus'
   import { saveProject as persistProject, saveDrawing, deleteProjectPersist } from './lib/stores/persistence'
+  import { refreshLicense, isBlocked, hasFullAccess } from './lib/stores/licenseStore'
   import SaveErrorBadge from './lib/components/SaveErrorBadge.svelte'
 
   let label = $state('')
   try { label = getCurrentWebviewWindow().label } catch {}
+
+  const WINDOW_COMPONENTS: Record<string, () => Promise<Component>> = {
+    visor: () => import('./lib/components/VisorWindow.svelte').then(m => m.default),
+    eventos: () => import('./lib/components/EventosWindow.svelte').then(m => m.default),
+    botonera: () => import('./lib/components/BotoneraWindow.svelte').then(m => m.default),
+    'botonera-flotante': () => import('./lib/components/FloatingBotonera.svelte').then(m => m.default),
+    'panel-control': () => import('./lib/components/PanelControlWindow.svelte').then(m => m.default),
+    exportar: () => import('./lib/components/ExportWindow.svelte').then(m => m.default),
+  }
+  let loadedWindow = $state<Component | null>(null)
+  $effect(() => {
+    const loader = WINDOW_COMPONENTS[label]
+    if (!loader) { loadedWindow = null; return }
+    let cancelled = false
+    loader().then(c => { if (!cancelled) loadedWindow = c }).catch(e => console.error('Failed to load window component:', e))
+    return () => { cancelled = true }
+  })
 
   let screen = $state<'home' | 'analysis' | 'projects' | 'botoneras'>(
     (typeof sessionStorage !== 'undefined' ? sessionStorage.getItem('screen') as 'home' | 'analysis' | 'projects' | 'botoneras' : null) ?? 'home'
@@ -59,7 +76,9 @@
   let showExport = $state(false)
   let openMenu = $state<string | null>(null)
   let showVersionDialog = $state(false)
+  let appVersion = $state('')
   let showHelpDialog = $state(false)
+  let helpSection = $state('home')
   let showOpenProjectDialog = $state(false)
   let showNewBotoneraPrompt = $state(false)
   let newBotoneraName = $state('')
@@ -67,6 +86,8 @@
   let showExportBotonerasDialog = $state(false)
   let exportSelectedProjectIds = $state(new Set<string>())
   let exportSelectedBotoneraIds = $state(new Set<string>())
+  let showSelectLayoutDialog = $state(false)
+  let pendingAnalysisStarted = $state(false)
 
   let timelineHeight = $state(180)
   let bottomView = $state<'timeline' | 'botonera' | 'dibujo'>('timeline')
@@ -137,6 +158,8 @@
     flushCleanup = setupBackgroundFlush()
     await loadProjects()
     setupMainWindowQuitHandler()
+    try { appVersion = await getVersion() } catch {}
+    await refreshLicense()
   })
 
   onDestroy(() => {
@@ -151,10 +174,25 @@
 
   function navigate(target: string) {
     if (target === 'analysis') {
-      openAnalysisWindows()
+      if (get(isBlocked)) return
+      const profiles = getProfiles()
+      if (profiles.length > 0) {
+        showSelectLayoutDialog = true
+      } else {
+        openAnalysisWindows()
+      }
     } else if (target === 'projects' || target === 'botoneras') {
       screen = target
     }
+  }
+
+  function applySelectedLayout(id: string) {
+    if (id) {
+      setLastUsedId(id)
+      try { localStorage.setItem('scua:selected-layout', id) } catch {}
+    }
+    showSelectLayoutDialog = false
+    openAnalysisWindows()
   }
 
   async function loadProjects() {
@@ -184,6 +222,7 @@
       created_at: new Date().toISOString(),
       season: newProjectSeason.trim() || undefined,
       comments: newProjectComments.trim() || undefined,
+      source_type: 'file',
     }
 
     try {
@@ -324,6 +363,7 @@
 
   async function exportProjectFromMenu() {
     if (!currentProj) return
+    if (!get(hasFullAccess)) return
     try {
       const path = await save({
         defaultPath: `${currentProj.name}.json`,
@@ -393,6 +433,7 @@
   }
 
   async function exportBotoneraFromMenu() {
+    if (!get(hasFullAccess)) return
     try {
       const bList = await invoke<Botonera[]>('get_botoneras')
       if (bList.length === 0) return
@@ -424,6 +465,7 @@
   async function exportSelectedProjects() {
     const ids = [...exportSelectedProjectIds]
     if (ids.length === 0) return
+    if (!get(hasFullAccess)) return
     const path = await save({
       defaultPath: 'proyectos-export.json',
       filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -445,7 +487,10 @@
   }
 
   async function openAnalysisWindows() {
-    const cfg = { label: 'panel-control', title: 'SCUA - Análisis', url: '/', w: 1280, h: 280, x: 0, y: 740 }
+    const selectedId = getSelectedLayoutId()
+    const selected = getProfile(selectedId)
+    const rect = selected?.windows.find(r => r.label === 'panel-control') ?? defaultWindowRect('panel-control')
+    const cfg = { label: 'panel-control', title: 'SCUA - Análisis', url: '/', w: rect?.w ?? 1280, h: rect?.h ?? 280, x: rect?.x ?? 0, y: rect?.y ?? 740 }
     try {
       const existing = await WebviewWindow.getByLabel(cfg.label)
       if (existing) { await closeWindowMarked(cfg.label); return }
@@ -464,9 +509,38 @@
     }
   }
 
+  function getSelectedLayoutId(): string {
+    try { return localStorage.getItem('scua:selected-layout') ?? '' } catch { return '' }
+  }
+
+  async function analyzeProject(proj: Project) {
+    try {
+      const existing = await WebviewWindow.getByLabel('panel-control')
+      if (existing) {
+        try { await emit(EVT_PROJECTS_OPEN, { projectId: proj.id }) } catch {}
+        try { await existing.setFocus() } catch {}
+        return
+      }
+      try { localStorage.setItem('scua:open-project', proj.id) } catch {}
+      new WebviewWindow('panel-control', {
+        url: '/',
+        title: 'SCUA - Análisis',
+        width: 1280,
+        height: 280,
+        x: 0,
+        y: 740,
+        decorations: true,
+        resizable: true,
+      })
+    } catch (e) {
+      console.error('Failed to open project for analysis:', e)
+    }
+  }
+
   async function exportSelectedBotoneras() {
     const ids = [...exportSelectedBotoneraIds]
     if (ids.length === 0) return
+    if (!get(hasFullAccess)) return
     const path = await save({
       defaultPath: 'botoneras-export.json',
       filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -491,18 +565,15 @@
 
 <svelte:window onmousemove={onDragMove} onmouseup={stopDrag} />
 
-{#if label === 'visor'}
-  <VisorWindow />
-{:else if label === 'eventos'}
-  <EventosWindow />
-{:else if label === 'botonera'}
-  <BotoneraWindow />
-{:else if label === 'botonera-flotante'}
-  <div class="h-screen w-screen"><FloatingBotonera /></div>
-{:else if label === 'panel-control'}
-  <PanelControlWindow />
-{:else if label === 'exportar'}
-  <ExportWindow />
+{#if label === 'botonera-flotante'}
+  <div class="h-screen w-screen">
+    {#each [loadedWindow] as C}
+      {#if C}<C />{/if}
+    {/each}
+  </div>{:else if label === 'visor' || label === 'eventos' || label === 'botonera' || label === 'panel-control' || label === 'exportar'}
+  {#each [loadedWindow] as C}
+    {#if C}<C />{/if}
+  {/each}
 {:else}
   <div class="h-screen w-screen bg-surface text-content flex flex-col overflow-hidden">
     <SaveErrorBadge />
@@ -523,7 +594,7 @@
           >Archivo</button>
           {#if openMenu === 'archivo'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; openAnalysisWindows() }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Análisis</button>
+              <button onclick={() => { openMenu = null; navigate('analysis') }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Análisis</button>
               <button onclick={() => { openMenu = null; screen = 'projects' }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Proyectos</button>
               <button onclick={() => { openMenu = null; screen = 'botoneras' }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Botoneras</button>
               <hr class="border-border my-1">
@@ -544,7 +615,7 @@
           >Ver</button>
           {#if openMenu === 'ver'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
+              <button onclick={() => { openMenu = null; helpSection = 'home'; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
               <button onclick={() => { openMenu = null; showVersionDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Versión</button>
             </div>
           {/if}
@@ -607,7 +678,7 @@
           >Ver</button>
           {#if openMenu === 'ver'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
+              <button onclick={() => { openMenu = null; helpSection = 'analysis'; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
               <button onclick={() => { openMenu = null; showVersionDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Versión</button>
             </div>
           {/if}
@@ -647,7 +718,7 @@
           >Ver</button>
           {#if openMenu === 'ver'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
+              <button onclick={() => { openMenu = null; helpSection = 'projects'; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
               <button onclick={() => { openMenu = null; showVersionDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Versión</button>
             </div>
           {/if}
@@ -687,7 +758,7 @@
           >Ver</button>
           {#if openMenu === 'ver'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
+              <button onclick={() => { openMenu = null; helpSection = 'botoneras'; showHelpDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Ayuda</button>
               <button onclick={() => { openMenu = null; showVersionDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Versión</button>
             </div>
           {/if}
@@ -851,7 +922,7 @@
                   onclick={() => toggleFilter(filter.code)}
                   class="text-xs px-2 py-0.5 rounded-full border-2 font-medium transition-all"
                   style="border-color: {filter.color}; color: {$selectedFilters.has(filter.code) ? 'white' : filter.color}; background: {$selectedFilters.has(filter.code) ? filter.color : 'transparent'}; box-shadow: {$selectedFilters.has(filter.code) ? '0 0 8px ' + filter.color + '88' : 'none'};"
-                >{filter.code} <span class="ml-1.5 text-[10px] opacity-80">{codeCounts[filter.code] ?? 0}</span></button>
+                ><span class="mr-1.5 text-[10px] opacity-80">{codeCounts[filter.code] ?? 0}</span>{filter.code}</button>
               {/each}
               <button
                 type="button"
@@ -862,7 +933,7 @@
                 class:border-yellow-500={$showFavoritesOnly}
                 class:text-yellow-500={!$showFavoritesOnly}
                 class:border-yellow-600={!$showFavoritesOnly}
-              >★ Favoritos <span class="ml-1 text-[10px] opacity-80">{favoriteCount}</span></button>
+              ><span class="mr-1 text-[10px] opacity-80">{favoriteCount}</span>★ Favoritos</button>
             </div>
           </div>
           <div class="flex-1 overflow-hidden">
@@ -879,7 +950,7 @@
         </div>
     </div>
   {:else if screen === 'projects'}
-  <ProjectManager onBack={() => screen = 'home'} />
+  <ProjectManager onBack={() => screen = 'home'} onAnalyze={analyzeProject} />
   {:else if screen === 'botoneras'}
   <ButtonManager onBack={() => screen = 'home'} />
   {/if}
@@ -888,63 +959,65 @@
 
 {#if showNewProject}
   <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showNewProject = false }}>
-    <div class="bg-surface-alt rounded-xl shadow-2xl w-[420px] p-6" role="presentation" onmousedown={(e) => e.stopPropagation()}>
-      <h2 class="text-lg font-semibold text-content mb-4">Nuevo Proyecto</h2>
+    <div class="bg-surface-alt rounded-xl shadow-2xl w-[420px] max-h-[85vh] flex flex-col" role="presentation" onmousedown={(e) => e.stopPropagation()}>
+      <h2 class="flex-shrink-0 px-6 pt-5 pb-3 text-lg font-semibold text-content">Nuevo Proyecto</h2>
 
-      <div class="space-y-4">
-        <div>
-          <label for="projectName" class="block text-sm text-content-secondary mb-1">Nombre del proyecto</label>
-          <input
-            id="projectName"
-            type="text"
-            bind:value={newProjectName}
-            placeholder="Ej: Partido vs Rival FC"
-            class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm"
-            onkeydown={(e) => e.key === 'Enter' && createNewProject()}
-          />
+      <div class="overflow-y-auto px-6 pb-4 min-h-0">
+        <div class="space-y-4">
+          <div>
+            <label for="projectName" class="block text-sm text-content-secondary mb-1">Nombre del proyecto</label>
+            <input
+              id="projectName"
+              type="text"
+              bind:value={newProjectName}
+              placeholder="Ej: Partido vs Rival FC"
+              class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm"
+              onkeydown={(e) => e.key === 'Enter' && createNewProject()}
+            />
+          </div>
+
+          <div>
+            <label for="projectSeason" class="block text-sm text-content-secondary mb-1">Temporada <span class="text-content-muted">(opcional)</span></label>
+            <input
+              id="projectSeason"
+              type="text"
+              bind:value={newProjectSeason}
+              placeholder="Ej: 2025-2026"
+              class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm"
+            />
+          </div>
+
+          <div>
+            <label for="projectComments" class="block text-sm text-content-secondary mb-1">Comentarios <span class="text-content-muted">(opcional)</span></label>
+            <textarea
+              id="projectComments"
+              bind:value={newProjectComments}
+              placeholder="Notas adicionales..."
+              rows="2"
+              class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm resize-none"
+            ></textarea>
+          </div>
+
+          {#if errorMsg}
+            <p class="text-red-400 text-xs">{errorMsg}</p>
+          {/if}
+
+          <p class="text-xs text-content-dim">Se abrirá el selector de archivos para elegir el video.</p>
         </div>
+      </div>
 
-        <div>
-          <label for="projectSeason" class="block text-sm text-content-secondary mb-1">Temporada <span class="text-content-muted">(opcional)</span></label>
-          <input
-            id="projectSeason"
-            type="text"
-            bind:value={newProjectSeason}
-            placeholder="Ej: 2025-2026"
-            class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm"
-          />
-        </div>
-
-        <div>
-          <label for="projectComments" class="block text-sm text-content-secondary mb-1">Comentarios <span class="text-content-muted">(opcional)</span></label>
-          <textarea
-            id="projectComments"
-            bind:value={newProjectComments}
-            placeholder="Notas adicionales..."
-            rows="2"
-            class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm resize-none"
-          ></textarea>
-        </div>
-
-        {#if errorMsg}
-          <p class="text-red-400 text-xs">{errorMsg}</p>
-        {/if}
-
-        <p class="text-xs text-content-dim">Se abrirá el selector de archivos para elegir el video.</p>
-
-        <div class="flex gap-2">
-          <button
-            type="button"
-            onclick={createNewProject}
-            disabled={!newProjectName.trim()}
-            class="flex-1 py-2 bg-primary hover:bg-primary-hover disabled:bg-surface-raised disabled:text-content-dim text-content-inverse rounded-lg text-sm font-medium transition-colors"
-          >
-            Crear y seleccionar video
-          </button>
-          <button type="button" onclick={() => showNewProject = false} class="flex-1 py-2 bg-surface-raised hover:bg-surface-hover text-content rounded-lg text-sm transition-colors">
-            Cancelar
-          </button>
-        </div>
+      <div class="flex-shrink-0 flex gap-2 px-6 pb-5">
+        <button
+          type="button"
+          onclick={createNewProject}
+          disabled={!newProjectName.trim()}
+          class="flex-1 py-2 bg-primary hover:bg-primary-hover disabled:bg-surface-raised disabled:text-content-dim text-content-inverse rounded-lg text-sm font-medium transition-colors"
+        >
+          Crear y seleccionar video
+        </button>
+        <button type="button" onclick={() => showNewProject = false} class="flex-1 py-2 bg-surface-raised hover:bg-surface-hover text-content rounded-lg text-sm transition-colors">
+          Cancelar
+        </button>
       </div>
     </div>
   </div>
@@ -1027,7 +1100,7 @@
         <img src={logo} alt="SCUA" class="h-14" />
         <div>
           <h2 class="text-lg font-bold text-content">SCUA</h2>
-          <p class="text-xs text-content-muted">v0.1.2</p>
+          <p class="text-xs text-content-muted">{appVersion ? `v${appVersion}` : '…'}</p>
         </div>
       </div>
       <p class="text-sm text-content-secondary">Sports Competition Unit Analyzer</p>
@@ -1037,18 +1110,27 @@
   </div>
 {/if}
 
-{#if showHelpDialog}
-  <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showHelpDialog = false }}>
-    <div class="bg-surface-alt rounded-xl shadow-2xl w-[420px] p-6" role="presentation" onmousedown={(e) => e.stopPropagation()}>
-      <div class="flex items-center gap-3 mb-4">
-        <img src={logo} alt="SCUA" class="h-10" />
-        <h2 class="text-lg font-bold text-content">Ayuda</h2>
+{#if showSelectLayoutDialog}
+  <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showSelectLayoutDialog = false }}>
+    <div class="bg-surface-alt rounded-xl shadow-2xl w-[380px] p-6" role="presentation" onmousedown={(e) => e.stopPropagation()}>
+      <h2 class="text-lg font-semibold text-content mb-1">Elegir disposición</h2>
+      <p class="text-xs text-content-muted mb-4">Selecciona la disposición de ventanas para el análisis.</p>
+      <div class="space-y-1 max-h-64 overflow-auto">
+        {#each $layoutProfiles as p (p.id)}
+          <button
+            type="button"
+            onclick={() => applySelectedLayout(p.id)}
+            class="block w-full text-left px-3 py-2 hover:bg-surface-raised rounded-lg transition-colors text-sm text-content"
+          >{p.name}</button>
+        {/each}
       </div>
-      <p class="text-sm text-content-dim">Ayuda pendiente de definir.</p>
-      <button onclick={() => showHelpDialog = false} class="w-full mt-4 py-2 bg-primary hover:bg-primary-hover text-content-inverse rounded-lg text-sm transition-colors">Cerrar</button>
+      <button type="button" onclick={() => applySelectedLayout('')} class="w-full mt-2 py-2 bg-surface-raised hover:bg-surface-hover text-content rounded-lg text-sm transition-colors">Disposición estándar</button>
+      <button type="button" onclick={() => showSelectLayoutDialog = false} class="w-full mt-2 py-2 bg-surface-raised hover:bg-surface-hover text-content-dim rounded-lg text-sm transition-colors">Cancelar</button>
     </div>
   </div>
 {/if}
+
+<HelpModal show={showHelpDialog} section={helpSection} onclose={() => showHelpDialog = false} />
 
 {#if showOpenProjectDialog}
   <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showOpenProjectDialog = false }}>

@@ -24,11 +24,13 @@ pub struct TagEvent {
     #[serde(default)]
     pub start_action: Option<String>,
     #[serde(default)]
-    pub start_detalles: Option<String>,
-    #[serde(default)]
     pub end_action: Option<String>,
     #[serde(default)]
+    pub start_detalles: Option<String>,
+    #[serde(default)]
     pub end_detalles: Option<String>,
+    #[serde(default)]
+    pub fav_order: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -100,6 +102,16 @@ fn restore_from_backup(db_path: &Path, backup_path: &Path) -> bool {
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct LicenseRecord {
+    pub id: String,
+    pub license_key: String,
+    pub license_type: String,
+    pub expires_at: Option<String>,
+    pub activated_at: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct DetalleDef {
     pub id: String,
     pub botonera_id: String,
@@ -123,6 +135,20 @@ pub struct Project {
     pub season: Option<String>,
     pub comments: Option<String>,
     pub botonera_id: Option<String>,
+    #[serde(default)]
+    pub source_type: Option<String>,
+    #[serde(default)]
+    pub home_team: Option<String>,
+    #[serde(default)]
+    pub away_team: Option<String>,
+    #[serde(default)]
+    pub match_date: Option<String>,
+    #[serde(default)]
+    pub result: Option<String>,
+    #[serde(default)]
+    pub competition: Option<String>,
+    #[serde(default)]
+    pub matchday: Option<String>,
 }
 
 pub struct Database {
@@ -174,7 +200,13 @@ impl Database {
                 created_at TEXT NOT NULL,
                 season TEXT,
                 comments TEXT,
-                botonera_id TEXT
+                botonera_id TEXT,
+                home_team TEXT,
+                away_team TEXT,
+                match_date TEXT,
+                result TEXT,
+                competition TEXT,
+                matchday TEXT
             );
             CREATE TABLE IF NOT EXISTS tag_buttons (
                 id TEXT PRIMARY KEY,
@@ -216,6 +248,18 @@ impl Database {
                 botonera_id TEXT NOT NULL,
                 name TEXT NOT NULL,
                 options TEXT NOT NULL DEFAULT '[]'
+            );
+            CREATE TABLE IF NOT EXISTS licenses (
+                id TEXT PRIMARY KEY,
+                license_key TEXT NOT NULL UNIQUE,
+                license_type TEXT NOT NULL,
+                expires_at TEXT,
+                activated_at TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 1
+            );
+            CREATE TABLE IF NOT EXISTS app_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
         ")?;
         // Migrate legacy column names (subtag→detalle, hotkey→atajo) in existing DBs
@@ -292,6 +336,14 @@ impl Database {
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN season TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN comments TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN botonera_id TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN source_type TEXT NOT NULL DEFAULT 'file'", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN home_team TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN away_team TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN match_date TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN result TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN competition TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN matchday TEXT", []);
+        let _ = conn.execute("ALTER TABLE tag_events ADD COLUMN fav_order INTEGER", []);
 
         conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_atajos TEXT NOT NULL DEFAULT '{}'", []).ok();
 
@@ -304,6 +356,9 @@ impl Database {
             )?;
             conn.execute("UPDATE tag_buttons SET botonera_id = ?1 WHERE botonera_id = '' OR botonera_id IS NULL", params![default_id])?;
         }
+
+        // Prune orphaned detalle references (IDs that no longer exist in detalle_defs)
+        Self::prune_orphan_detalles(&conn)?;
 
         // Normalize legacy JSON array fields: empty or invalid values become '[]'
         {
@@ -366,18 +421,55 @@ impl Database {
         Ok(())
     }
 
+    fn prune_orphan_detalles(conn: &Connection) -> Result<(), rusqlite::Error> {
+        // Collect all valid detalle definition IDs
+        let mut def_stmt = conn.prepare("SELECT id FROM detalle_defs")?;
+        let valid_ids: Vec<String> = def_stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        drop(def_stmt);
+        let valid: std::collections::HashSet<String> = valid_ids.into_iter().collect();
+
+        let mut stmt = conn.prepare("SELECT id, detalles, detalle_mode FROM tag_buttons")?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<_, _>>()?;
+        drop(stmt);
+
+        for (id, detalles, detalle_mode) in rows {
+            let parsed: Vec<String> = if is_valid_json_array(&detalles) {
+                serde_json::from_str::<Vec<String>>(&detalles).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let kept: Vec<String> = parsed.into_iter().filter(|d| valid.contains(d)).collect();
+            let kept_len = kept.len();
+            let new_detalles = serde_json::to_string(&kept).unwrap_or_else(|_| "[]".to_string());
+            let change_mode = kept_len == 0 && detalle_mode == "zones";
+            let new_mode = if change_mode { "none".to_string() } else { detalle_mode.clone() };
+            if new_detalles != detalles || new_mode != detalle_mode {
+                conn.execute(
+                    "UPDATE tag_buttons SET detalles = ?1, detalle_mode = ?2 WHERE id = ?3",
+                    params![new_detalles, new_mode, id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn create_project(&self, project: &Project) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
+        let source_type = project.source_type.clone().unwrap_or_else(|| "file".to_string());
         conn.execute(
-            "INSERT INTO projects (id, name, video_path, created_at, season, comments, botonera_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![project.id, project.name, project.video_path, project.created_at, project.season, project.comments, project.botonera_id],
+            "INSERT INTO projects (id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            params![project.id, project.name, project.video_path, project.created_at, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday],
         )?;
         Ok(())
     }
 
     pub fn get_projects(&self) -> Result<Vec<Project>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id FROM projects ORDER BY created_at DESC")?;
+        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday FROM projects ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok(Project {
                 id: row.get(0)?,
@@ -387,6 +479,13 @@ impl Database {
                 season: row.get(4)?,
                 comments: row.get(5)?,
                 botonera_id: row.get(6)?,
+                source_type: row.get(7)?,
+                home_team: row.get(8)?,
+                away_team: row.get(9)?,
+                match_date: row.get(10)?,
+                result: row.get(11)?,
+                competition: row.get(12)?,
+                matchday: row.get(13)?,
             })
         })?;
         let mut projects = Vec::new();
@@ -396,11 +495,47 @@ impl Database {
         Ok(projects)
     }
 
+    pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday FROM projects WHERE id = ?1")?;
+        let mut rows = stmt.query_map(params![project_id], |row| {
+            Ok(Project {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                video_path: row.get(2)?,
+                created_at: row.get(3)?,
+                season: row.get(4)?,
+                comments: row.get(5)?,
+                botonera_id: row.get(6)?,
+                source_type: row.get(7)?,
+                home_team: row.get(8)?,
+                away_team: row.get(9)?,
+                match_date: row.get(10)?,
+                result: row.get(11)?,
+                competition: row.get(12)?,
+                matchday: row.get(13)?,
+            })
+        })?;
+        match rows.next() {
+            Some(Ok(p)) => Ok(Some(p)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn set_project_recording_result(&self, project_id: &str, video_path: &str, source_type: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE projects SET video_path = ?1, source_type = ?2 WHERE id = ?3",
+            params![video_path, source_type, project_id],
+        )?;
+        Ok(())
+    }
+
     pub fn add_event(&self, event: &TagEvent) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT OR REPLACE INTO tag_events (id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-            params![event.id, event.project_id, event.code, event.label, event.color, event.mode, event.start_time, event.end_time, event.created_at, event.detalle_values, event.flagged, event.comment, event.start_action, event.start_detalles, event.end_action, event.end_detalles],
+            "INSERT OR REPLACE INTO tag_events (id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles, fav_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            params![event.id, event.project_id, event.code, event.label, event.color, event.mode, event.start_time, event.end_time, event.created_at, event.detalle_values, event.flagged, event.comment, event.start_action, event.start_detalles, event.end_action, event.end_detalles, event.fav_order],
         )?;
         Ok(())
     }
@@ -408,7 +543,7 @@ impl Database {
     pub fn get_events(&self, project_id: &str) -> Result<Vec<TagEvent>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles FROM tag_events WHERE project_id = ?1 ORDER BY start_time ASC"
+            "SELECT id, project_id, code, label, color, mode, start_time, end_time, created_at, detalle_values, flagged, comment, start_action, start_detalles, end_action, end_detalles, fav_order FROM tag_events WHERE project_id = ?1 ORDER BY start_time ASC"
         )?;
         let rows = stmt.query_map(params![project_id], |row| {
             Ok(TagEvent {
@@ -428,6 +563,7 @@ impl Database {
                 start_detalles: row.get(13)?,
                 end_action: row.get(14)?,
                 end_detalles: row.get(15)?,
+                fav_order: row.get(16)?,
             })
         })?;
         let mut events = Vec::new();
@@ -613,10 +749,98 @@ impl Database {
 
     pub fn update_project(&self, project: &Project) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
+        let source_type = project.source_type.clone().unwrap_or_else(|| "file".to_string());
         conn.execute(
-            "UPDATE projects SET name = ?1, video_path = ?2, season = ?3, comments = ?4, botonera_id = ?5 WHERE id = ?6",
-            params![project.name, project.video_path, project.season, project.comments, project.botonera_id, project.id],
+            "UPDATE projects SET name = ?1, video_path = ?2, season = ?3, comments = ?4, botonera_id = ?5, source_type = ?6, home_team = ?7, away_team = ?8, match_date = ?9, result = ?10, competition = ?11, matchday = ?12 WHERE id = ?13",
+            params![project.name, project.video_path, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday, project.id],
         )?;
+        Ok(())
+    }
+
+    pub fn get_active_license(&self) -> Result<Option<LicenseRecord>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT id, license_key, license_type, expires_at, activated_at, is_active FROM licenses WHERE is_active = 1 ORDER BY activated_at DESC LIMIT 1"
+        )?;
+        let mut rows = stmt.query_map([], |row| {
+            Ok(LicenseRecord {
+                id: row.get(0)?,
+                license_key: row.get(1)?,
+                license_type: row.get(2)?,
+                expires_at: row.get(3)?,
+                activated_at: row.get(4)?,
+                is_active: row.get::<_, i64>(5)? != 0,
+            })
+        })?;
+        match rows.next() {
+            Some(Ok(lic)) => Ok(Some(lic)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn license_key_exists(&self, key: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM licenses WHERE license_key = ?1",
+            params![key],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    pub fn insert_license(&self, record: &LicenseRecord) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO licenses (id, license_key, license_type, expires_at, activated_at, is_active) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![record.id, record.license_key, record.license_type, record.expires_at, record.activated_at, record.is_active as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn deactivate_all_licenses(&self) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("UPDATE licenses SET is_active = 0", [])?;
+        Ok(())
+    }
+
+    pub fn set_app_meta(&self, key: &str, value: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO app_meta (key, value) VALUES (?1, ?2)",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_app_meta(&self, key: &str) -> Result<Option<String>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT value FROM app_meta WHERE key = ?1")?;
+        let mut rows = stmt.query_map(params![key], |row| row.get::<_, String>(0))?;
+        match rows.next() {
+            Some(Ok(v)) => Ok(Some(v)),
+            _ => Ok(None),
+        }
+    }
+
+    pub fn restore_license_from_backup(&self, key: &str, license_type: &str, expires_at: Option<&str>, activated_at: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let exists: bool = conn.query_row(
+            "SELECT COUNT(*) FROM licenses WHERE license_key = ?1",
+            params![key],
+            |row| row.get::<_, i64>(0),
+        )? > 0;
+        if exists {
+            conn.execute(
+                "UPDATE licenses SET is_active = 1 WHERE license_key = ?1",
+                params![key],
+            )?;
+        } else {
+            let id = format!("lic-{}", uuid::Uuid::new_v4());
+            conn.execute(
+                "INSERT INTO licenses (id, license_key, license_type, expires_at, activated_at, is_active) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+                params![id, key, license_type, expires_at, activated_at],
+            )?;
+        }
         Ok(())
     }
 }

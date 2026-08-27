@@ -52,6 +52,7 @@ export interface TagEvent {
   start_detalles?: string
   end_action?: string
   end_detalles?: string
+  fav_order?: number | null
 }
 
 export interface Project {
@@ -62,6 +63,13 @@ export interface Project {
   season?: string
   comments?: string
   botonera_id?: string
+  source_type?: 'file' | 'live'
+  home_team?: string
+  away_team?: string
+  match_date?: string
+  result?: string
+  competition?: string
+  matchday?: string
 }
 
 export interface ClipExport {

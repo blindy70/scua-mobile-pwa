@@ -252,6 +252,56 @@ pub fn overlay_images_with_timeline(
     }
 }
 
+pub fn finalize_live_segments(segments: &[PathBuf], output: &Path, resource_dir: &Path) -> Result<String, String> {
+    if segments.is_empty() {
+        return Err("No hay segmentos de grabación para finalizar".into());
+    }
+    let ffmpeg = find_ffmpeg(resource_dir)?;
+    let output_dir = Path::new(output).parent().unwrap();
+    std::fs::create_dir_all(output_dir).map_err(|e| format!("Failed to create output dir: {}", e))?;
+
+    let status = if segments.len() == 1 {
+        Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-i", segments[0].to_str().unwrap(),
+                "-map", "0",
+                "-c", "copy",
+                output.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| format!("FFmpeg execution failed: {}", e))?
+    } else {
+        let list_path = output_dir.join("scua-concat-list.txt");
+        let mut list_file = String::new();
+        for seg in segments {
+            let path_str = seg.to_string_lossy().replace('\\', "/");
+            list_file.push_str(&format!("file '{}'\n", path_str));
+        }
+        std::fs::write(&list_path, &list_file).map_err(|e| format!("Failed to write concat list: {}", e))?;
+        let result = Command::new(&ffmpeg)
+            .args([
+                "-y",
+                "-f", "concat",
+                "-safe", "0",
+                "-i", list_path.to_str().unwrap(),
+                "-map", "0",
+                "-c", "copy",
+                output.to_str().unwrap(),
+            ])
+            .output()
+            .map_err(|e| format!("FFmpeg execution failed: {}", e))?;
+        let _ = std::fs::remove_file(&list_path);
+        result
+    };
+
+    if status.status.success() {
+        Ok(format!("Finalized: {}", output.display()))
+    } else {
+        Err(String::from_utf8_lossy(&status.stderr).to_string())
+    }
+}
+
 pub fn overlay_image_on_video(video_path: &str, overlay_path: &str, output_path: &str, resource_dir: &Path) -> Result<String, String> {
     let ffmpeg = find_ffmpeg(resource_dir)?;
     let output_dir = Path::new(output_path).parent().unwrap();

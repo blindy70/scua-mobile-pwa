@@ -6,6 +6,8 @@
   import type { ClipExport, DetalleDef, TagEvent } from '../types'
   import { join } from '@tauri-apps/api/path'
   import { open } from '@tauri-apps/plugin-dialog'
+  import { hasFullAccess } from '../stores/licenseStore'
+  import { get } from 'svelte/store'
 
   let { show, onclose, botoneraCodes, detalleDefs }: {
     show: boolean
@@ -76,6 +78,7 @@
 
   async function startExport() {
     if (!exportPath) return
+    if (!get(hasFullAccess)) return
     isExporting = true
     results = []
 

@@ -37,12 +37,22 @@
   let editingIndex = $state<number | null>(null)
   let drag: { type: 'move' | 'resize-w' | 'resize-h' | 'resize-both'; idx: number; startX: number; startY: number; origX: number; origY: number; origW: number; origH: number } | null = null
   let saveError = $state('')
+  let previousMode: 'auto' | 'manual' | 'etiqueta' = 'auto'
 
   let editForm = $state({
     code: '', color: '#3b82f6', mode: 'auto' as 'auto' | 'manual' | 'etiqueta',
     pre_seconds: 3, post_seconds: 1, atajo: '', links: '[]' as string,
     detalles: '[]' as string, accion: '',
     detalle_mode: 'none' as 'none' | 'zones', detalle_order: '' as string, detalle_zone_names: '{}' as string, detalle_atajos: '{}' as string,
+  })
+
+  $effect(() => {
+    const m = editForm.mode
+    if (previousMode !== m) {
+      if (m === 'manual') { editForm.pre_seconds = 0; editForm.post_seconds = 0 }
+      else if (m === 'auto' && previousMode === 'manual') { editForm.pre_seconds = 3; editForm.post_seconds = 1 }
+      previousMode = m
+    }
   })
   let linkedSet = $state<Set<string>>(new Set())
   let selectedDetalleIds = $state<Set<string>>(new Set())
@@ -122,9 +132,12 @@
     const b = editButtons[i]
     editingIndex = i
     detalleError = ''
-    editForm = { code: b.code, color: b.color, mode: b.mode, pre_seconds: b.pre_seconds, post_seconds: b.post_seconds, atajo: b.atajo, links: b.links, detalles: normalizeArrayJson(b.detalles), accion: b.accion ?? '', detalle_mode: b.detalle_mode === 'zones' ? 'zones' : 'none', detalle_order: typeof b.detalle_order === 'string' ? b.detalle_order : '', detalle_zone_names: normalizeZoneNamesJson(b.detalle_zone_names), detalle_atajos: normalizeZoneNamesJson(b.detalle_atajos) }
+    previousMode = b.mode
+    const defIds = new Set<string>((detalleDefs ?? []).map(d => d.id))
+    const keptDetalles = parseArraySafe(normalizeArrayJson(b.detalles)).filter(id => defIds.has(id))
+    editForm = { code: b.code, color: b.color, mode: b.mode, pre_seconds: b.pre_seconds, post_seconds: b.post_seconds, atajo: b.atajo, links: b.links, detalles: JSON.stringify(keptDetalles), accion: b.accion ?? '', detalle_mode: b.detalle_mode === 'zones' && keptDetalles.length > 0 ? 'zones' : 'none', detalle_order: typeof b.detalle_order === 'string' ? b.detalle_order : '', detalle_zone_names: normalizeZoneNamesJson(b.detalle_zone_names), detalle_atajos: normalizeZoneNamesJson(b.detalle_atajos) }
     linkedSet = new Set<string>(parseArraySafe(b.links))
-    selectedDetalleIds = new Set<string>(parseArraySafe(b.detalles))
+    selectedDetalleIds = new Set<string>(keptDetalles)
   }
 
   function toggleLink(targetId: string) {
@@ -530,17 +543,18 @@
                   <option value="etiqueta">Etiqueta</option>
                 </select>
               </div>
-              {#if editForm.mode === 'auto'}
+              {#if editForm.mode === 'auto' || editForm.mode === 'manual'}
                 <div>
                   <label for="vbe-pre" class="block text-xs text-content-secondary mb-1">Pre (seg)</label>
-                  <input id="vbe-pre" type="number" bind:value={editForm.pre_seconds} min="0" max="30" step="0.5" class="w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
+                  <input id="vbe-pre" type="number" bind:value={editForm.pre_seconds} min={editForm.mode === 'manual' ? -30 : 0} max="30" step={editForm.mode === 'manual' ? 1 : 0.5} class="w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
                 </div>
                 <div>
                   <label for="vbe-post" class="block text-xs text-content-secondary mb-1">Post (seg)</label>
-                  <input id="vbe-post" type="number" bind:value={editForm.post_seconds} min="0" max="30" step="0.5" class="w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
+                  <input id="vbe-post" type="number" bind:value={editForm.post_seconds} min={editForm.mode === 'manual' ? -30 : 0} max="30" step={editForm.mode === 'manual' ? 1 : 0.5} class="w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
                 </div>
-              {:else if editForm.mode === 'manual'}
-                <div class="col-span-2 text-xs text-yellow-400 flex items-center">Pulsa una vez para iniciar, otra para finalizar</div>
+                {#if editForm.mode === 'manual'}
+                  <div class="col-span-2 text-xs text-yellow-400 flex items-center">Pulsa una vez para iniciar, otra para finalizar. Pre/Post ajustan el margen del evento.</div>
+                {/if}
               {:else}
                 <div class="col-span-2 text-xs text-blue-400 flex items-center">Marca una etiqueta en el momento actual (sin video)</div>
               {/if}

@@ -3,9 +3,10 @@
 mod database;
 mod ffmpeg;
 mod videoserver;
+mod license;
 
-use database::{Database, Project, TagButton, TagEvent, Botonera, DetalleDef};
-use ffmpeg::{ClipExport, OverlaySegment, cut_clips_batch, overlay_image_on_video};
+use database::{Database, Project, TagButton, TagEvent, Botonera, DetalleDef, LicenseRecord};
+use ffmpeg::{ClipExport, OverlaySegment, cut_clips_batch, overlay_image_on_video, finalize_live_segments};
 use tauri::Manager;
 use std::sync::Mutex;
 use std::path::PathBuf;
@@ -146,6 +147,87 @@ fn get_video_url(state: tauri::State<AppState>, path: String) -> Result<String, 
     Ok(format!("http://127.0.0.1:{}/video?path={}", port, url_encode(&path)))
 }
 
+fn live_dir_for(app: &tauri::AppHandle, project_id: &str) -> Result<PathBuf, String> {
+    if project_id.is_empty() || project_id.contains("..") || project_id.contains('/') || project_id.contains('\\') {
+        return Err("Identificador de proyecto no válido".into());
+    }
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?.join("live").join(project_id);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("Error al crear directorio de grabación: {}", e))?;
+    Ok(dir)
+}
+
+#[tauri::command]
+fn get_live_dir(app: tauri::AppHandle, project_id: String) -> Result<String, String> {
+    let dir = live_dir_for(&app, &project_id)?;
+    Ok(dir.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn append_live_chunk(app: tauri::AppHandle, project_id: String, file_name: String, data_b64: String) -> Result<(), String> {
+    use base64::Engine as _;
+    if file_name.contains("..") || file_name.contains('/') || file_name.contains('\\') {
+        return Err("Nombre de segmento no válido".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(&data_b64)
+        .map_err(|e| format!("Error decoding base64: {}", e))?;
+    if bytes.is_empty() {
+        return Ok(());
+    }
+    let dir = live_dir_for(&app, &project_id)?;
+    let path = dir.join(&file_name);
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&path)
+        .map_err(|e| format!("Error al abrir archivo de grabación: {}", e))?;
+    file.write_all(&bytes).map_err(|e| format!("Error al escribir chunk: {}", e))
+}
+
+#[tauri::command]
+async fn finalize_live_recording(app: tauri::AppHandle, state: tauri::State<'_, AppState>, project_id: String) -> Result<Project, String> {
+    let resource_dir = state.resource_dir.clone();
+    let pid = project_id.clone();
+    let output: PathBuf = tauri::async_runtime::spawn_blocking(move || -> Result<PathBuf, String> {
+        let dir = live_dir_for(&app, &pid)?;
+        let mut segments: Vec<PathBuf> = Vec::new();
+        let entries = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_file() { continue }
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if !name.starts_with("seg") { continue }
+            let ext_ok = name.ends_with(".webm") || name.ends_with(".mp4");
+            if ext_ok { segments.push(p); }
+        }
+        segments.sort();
+        if segments.is_empty() {
+            return Err("No se encontraron segmentos de grabación para finalizar".into());
+        }
+        let ext = segments[0].extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "webm".into());
+        let output = dir.join(format!("partido-final.{}", ext));
+        finalize_live_segments(&segments, &output, &resource_dir)?;
+        // Clean up raw segments only after a successful concat
+        for seg in &segments {
+            let _ = std::fs::remove_file(seg);
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|e| format!("Error en tarea de finalización: {}", e))??;
+
+    state.db.set_project_recording_result(&project_id, &output.to_string_lossy(), "file").map_err(|e| e.to_string())?;
+    state.db.get_project(&project_id).map_err(|e| e.to_string())?
+        .ok_or_else(|| "Proyecto no encontrado tras finalizar".into())
+}
+
+#[tauri::command]
+fn discard_live_recording(app: tauri::AppHandle, project_id: String) -> Result<(), String> {
+    let dir = live_dir_for(&app, &project_id)?;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("Error al eliminar la grabación: {}", e))?;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn get_app_temp_dir(app: tauri::AppHandle) -> Result<String, String> {
     let dir = app.path().temp_dir().map_err(|e| e.to_string())?;
@@ -176,10 +258,215 @@ fn url_encode(s: &str) -> String {
     result
 }
 
+#[tauri::command]
+fn check_license(state: tauri::State<AppState>) -> Result<license::LicenseStatus, String> {
+    // Check if there's an active license in DB
+    let active = state.db.get_active_license().map_err(|e| e.to_string())?;
+
+    // If no active license in DB, try restoring from backup
+    let active = match active {
+        Some(lic) => Some(lic),
+        None => {
+            if let Some(backup) = license::read_backup() {
+                let _ = state.db.restore_license_from_backup(
+                    &backup.license_key,
+                    &backup.license_type,
+                    backup.expires_at.as_deref(),
+                    &backup.activated_at,
+                );
+                state.db.get_active_license().map_err(|e| e.to_string())?
+            } else {
+                None
+            }
+        }
+    };
+
+    let trial_used = state.db.get_app_meta("trial_used").map_err(|e| e.to_string())?
+        .map(|v| v == "true")
+        .unwrap_or(false);
+
+    match active {
+        None => Ok(license::LicenseStatus {
+            valid: false,
+            license_type: None,
+            expires_at: None,
+            days_remaining: None,
+            trial_available: !trial_used,
+        }),
+        Some(lic) => {
+            // Trial licenses are locally generated — skip signature verification
+            if lic.license_type == "trial" {
+                if let Some(ref exp) = lic.expires_at {
+                    let exp_ts = chrono::NaiveDateTime::parse_from_str(exp, "%Y-%m-%dT%H:%M:%S")
+                        .and_then(|ndt| Ok(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(ndt, chrono::Utc)))
+                        .ok();
+                    if let Some(exp_dt) = exp_ts {
+                        let now = chrono::Utc::now();
+                        if now > exp_dt {
+                            return Ok(license::LicenseStatus {
+                                valid: false,
+                                license_type: Some(lic.license_type),
+                                expires_at: lic.expires_at,
+                                days_remaining: Some(0),
+                                trial_available: false,
+                            });
+                        }
+                        let days = (exp_dt - now).num_days();
+                        return Ok(license::LicenseStatus {
+                            valid: true,
+                            license_type: Some(lic.license_type),
+                            expires_at: lic.expires_at,
+                            days_remaining: Some(days),
+                            trial_available: false,
+                        });
+                    }
+                }
+                return Ok(license::LicenseStatus {
+                    valid: true,
+                    license_type: Some(lic.license_type),
+                    expires_at: lic.expires_at,
+                    days_remaining: None,
+                    trial_available: false,
+                });
+            }
+
+            // Verify signature — if key is corrupted/invalid, treat as no license
+            let payload = match license::verify_and_extract(&lic.license_key) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(license::LicenseStatus {
+                        valid: false,
+                        license_type: None,
+                        expires_at: None,
+                        days_remaining: None,
+                        trial_available: !trial_used,
+                    });
+                }
+            };
+
+            // Check expiry
+            if let Some(expiry_ts) = payload.expiry {
+                let now = chrono::Utc::now().timestamp();
+                if now > expiry_ts {
+                    return Ok(license::LicenseStatus {
+                        valid: false,
+                        license_type: Some(lic.license_type),
+                        expires_at: lic.expires_at,
+                        days_remaining: Some(0),
+                        trial_available: !trial_used,
+                    });
+                }
+                let days = (expiry_ts - now) / 86400;
+                Ok(license::LicenseStatus {
+                    valid: true,
+                    license_type: Some(lic.license_type),
+                    expires_at: lic.expires_at,
+                    days_remaining: Some(days),
+                    trial_available: !trial_used,
+                })
+            } else {
+                // Perpetual
+                Ok(license::LicenseStatus {
+                    valid: true,
+                    license_type: Some(lic.license_type),
+                    expires_at: None,
+                    days_remaining: None,
+                    trial_available: !trial_used,
+                })
+            }
+        }
+    }
+}
+
+#[tauri::command]
+fn activate_license(state: tauri::State<AppState>, key: String) -> Result<(bool, String), String> {
+    let payload = license::verify_and_extract(&key).map_err(|e| e.to_string())?;
+
+    if state.db.license_key_exists(&key).map_err(|e| e.to_string())? {
+        return Ok((false, "Esta licencia ya ha sido utilizada".into()));
+    }
+
+    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let expires_at = payload.expiry.map(|ts| {
+        chrono::DateTime::from_timestamp(ts, 0)
+            .map(|dt| dt.format("%Y-%m-%dT%H:%M:%S").to_string())
+            .unwrap_or_default()
+    });
+
+    // Deactivate any existing license first
+    state.db.deactivate_all_licenses().map_err(|e| e.to_string())?;
+
+    let record = LicenseRecord {
+        id: format!("lic-{}", uuid::Uuid::new_v4()),
+        license_key: key.clone(),
+        license_type: payload.license_type.clone(),
+        expires_at: expires_at.clone(),
+        activated_at: now.clone(),
+        is_active: true,
+    };
+    state.db.insert_license(&record).map_err(|e| e.to_string())?;
+
+    // Save backup to %PROGRAMDATA%
+    let _ = license::save_backup(&key, &payload, &now);
+
+    Ok((true, "Licencia activada correctamente".into()))
+}
+
+#[tauri::command]
+fn deactivate_license(state: tauri::State<AppState>) -> Result<(), String> {
+    state.db.deactivate_all_licenses().map_err(|e| e.to_string())?;
+    license::delete_backup().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command]
+fn start_trial(state: tauri::State<AppState>) -> Result<(bool, String), String> {
+    let trial_used = state.db.get_app_meta("trial_used").map_err(|e| e.to_string())?
+        .map(|v| v == "true")
+        .unwrap_or(false);
+
+    if trial_used {
+        return Ok((false, "La prueba gratuita ya ha sido utilizada en esta instalación".into()));
+    }
+
+    let now = chrono::Utc::now();
+    let expires = now + chrono::Duration::days(30);
+    let now_str = now.format("%Y-%m-%dT%H:%M:%S").to_string();
+    let expires_str = expires.format("%Y-%m-%dT%H:%M:%S").to_string();
+
+    // Deactivate any existing license
+    state.db.deactivate_all_licenses().map_err(|e| e.to_string())?;
+
+    let record = LicenseRecord {
+        id: format!("lic-{}", uuid::Uuid::new_v4()),
+        license_key: String::new(),
+        license_type: "trial".into(),
+        expires_at: Some(expires_str),
+        activated_at: now_str,
+        is_active: true,
+    };
+    state.db.insert_license(&record).map_err(|e| e.to_string())?;
+    state.db.set_app_meta("trial_used", "true").map_err(|e| e.to_string())?;
+
+    Ok((true, "Prueba activada correctamente — 30 días".into()))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let video_server = videoserver::VideoServer::start().expect("failed to start video server");
     let server_port = video_server.port;
+
+    // Auto-grant camera/microphone permission prompts inside WebView2 (needed for live capture).
+    // Preserves any browser args already configured by the user.
+    #[cfg(target_os = "windows")]
+    {
+        const FLAG: &str = "--use-fake-ui-for-media-stream";
+        let existing = std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").unwrap_or_default();
+        if !existing.contains(FLAG) {
+            let merged = if existing.is_empty() { FLAG.to_string() } else { format!("{} {}", existing, FLAG) };
+            std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+        }
+    }
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -237,8 +524,16 @@ pub fn run() {
             get_drawing,
             get_video_url,
             get_app_temp_dir,
+            get_live_dir,
+            append_live_chunk,
+            finalize_live_recording,
+            discard_live_recording,
             export_video_overlay,
             export_video_overlay_segments,
+            check_license,
+            activate_license,
+            deactivate_license,
+            start_trial,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

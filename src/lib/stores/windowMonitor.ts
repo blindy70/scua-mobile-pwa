@@ -1,15 +1,18 @@
-import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { WebviewWindow, getCurrentWebviewWindow, type WebviewWindow as WebviewWindowType } from '@tauri-apps/api/webviewWindow'
+import { LogicalSize, LogicalPosition } from '@tauri-apps/api/dpi'
+import type { WindowRect, LayoutProfile } from './layoutProfiles'
 import { confirm } from '@tauri-apps/plugin-dialog'
 import { get } from 'svelte/store'
 import { publish, onEvent, EVT_WINDOW_READY, EVT_SYNC_INIT, EVT_APP_QUIT } from './syncBus'
 import { flushQueue, getPendingCount } from './persistence'
 import { currentTime, isPlaying, videoDuration, videoPath } from './videoStore'
 import { events, selectedEventIds } from './eventStore'
-import { activeEventId, segmentEndTime } from './uiStore'
+import { activeEventId, segmentEndTime, presentationQueue, presentationIndex } from './uiStore'
 import { currentProject } from './projectStore'
 import { selectedBotoneraId, currentBotoneraButtons } from './botoneraStore'
+import { isLive, liveRecordingActive, liveSession } from './liveStore'
 
-const POLL_INTERVAL = 3000
+const POLL_INTERVAL = 1500
 
 interface WindowConfig {
   label: string
@@ -28,20 +31,85 @@ const ANALYSIS_WINDOWS: WindowConfig[] = [
   { label: 'panel-control', title: 'SCUA - Análisis', w: 1280, h: 280, x: 0, y: 740 },
 ]
 
+export async function readWindowRect(w: WebviewWindowType): Promise<WindowRect | null> {
+  try {
+    const scale = await w.scaleFactor()
+    const size = await w.innerSize()
+    const pos = await w.outerPosition()
+    const logicalPos = pos.toLogical(scale)
+    return {
+      label: w.label,
+      w: Math.round(size.width / scale),
+      h: Math.round(size.height / scale),
+      x: Math.round(logicalPos.x),
+      y: Math.round(logicalPos.y),
+    }
+  } catch {
+    return null
+  }
+}
+
+export async function captureWindowRects(labels: string[]): Promise<WindowRect[]> {
+  const rects: WindowRect[] = []
+  for (const label of labels) {
+    try {
+      const w = await WebviewWindow.getByLabel(label)
+      if (!w) continue
+      const r = await readWindowRect(w)
+      if (r) rects.push(r)
+    } catch {}
+  }
+  return rects
+}
+
+export async function applyWindowRect(label: string, rect: WindowRect) {
+  try {
+    const w = await WebviewWindow.getByLabel(label)
+    if (!w) return false
+    await w.setSize(new LogicalSize(rect.w, rect.h))
+    await w.setPosition(new LogicalPosition(rect.x, rect.y))
+    return true
+  } catch { return false }
+}
+
+export function defaultWindowRect(label: string): WindowRect | null {
+  const cfg = ANALYSIS_WINDOWS.find(c => c.label === label)
+  if (!cfg) return null
+  return { label: cfg.label, w: cfg.w, h: cfg.h, x: cfg.x, y: cfg.y }
+}
+
+export { ANALYSIS_WINDOWS }
+
 function openWindow(cfg: WindowConfig) {
   try {
+    const rect = getSelectedProfileRect(cfg.label) ?? { w: cfg.w, h: cfg.h, x: cfg.x, y: cfg.y }
     new WebviewWindow(cfg.label, {
       url: '/',
       title: cfg.title,
-      width: cfg.w,
-      height: cfg.h,
-      x: cfg.x,
-      y: cfg.y,
+      width: rect.w,
+      height: rect.h,
+      x: rect.x,
+      y: rect.y,
       decorations: cfg.decorations ?? true,
       resizable: true,
+      visible: false,
     })
   } catch (e) {
     console.error(`Failed to reopen window ${cfg.label}:`, e)
+  }
+}
+
+function getSelectedProfileRect(label: string): WindowRect | null {
+  try {
+    const id = localStorage.getItem('scua:selected-layout')
+    if (!id) return null
+    const raw = localStorage.getItem('scua:layout-profiles')
+    if (!raw) return null
+    const profiles: LayoutProfile[] = JSON.parse(raw)
+    const profile = profiles.find(p => p.id === id)
+    return profile?.windows.find(r => r.label === label) ?? null
+  } catch {
+    return null
   }
 }
 
@@ -93,7 +161,7 @@ export function startWindowMonitor(localLabel: string) {
         const existing = await WebviewWindow.getByLabel(sibling.label)
         if (existing) continue
         // Double-check after a short delay to rule out transient false negatives
-        await new Promise(r => setTimeout(r, 400))
+        await new Promise(r => setTimeout(r, 150))
         const recheck = await WebviewWindow.getByLabel(sibling.label)
         if (recheck || closingLabels.has(sibling.label)) continue
         openWindow(sibling)
@@ -212,6 +280,11 @@ interface FullState {
   selectedBotoneraId: string
   currentBotoneraButtons: object[]
   selectedEventIds: string[]
+  isLive: boolean
+  liveRecordingActive: boolean
+  liveSession: object | null
+  presentationQueue: string[] | null
+  presentationIndex: number
 }
 
 export function getFullState(): FullState {
@@ -227,6 +300,11 @@ export function getFullState(): FullState {
     selectedBotoneraId: get(selectedBotoneraId),
     currentBotoneraButtons: get(currentBotoneraButtons) as object[],
     selectedEventIds: [...get(selectedEventIds)],
+    isLive: get(isLive),
+    liveRecordingActive: get(liveRecordingActive),
+    liveSession: get(liveSession) as object | null,
+    presentationQueue: get(presentationQueue),
+    presentationIndex: get(presentationIndex),
   }
 }
 
@@ -252,6 +330,11 @@ export function applyFullState(state: FullState) {
   selectedBotoneraId.set(state.selectedBotoneraId)
   currentBotoneraButtons.set(state.currentBotoneraButtons as any)
   selectedEventIds.set(new Set(state.selectedEventIds ?? []))
+  isLive.set(!!state.isLive)
+  liveRecordingActive.set(!!state.liveRecordingActive)
+  liveSession.set((state.liveSession as any) ?? null)
+  presentationQueue.set(state.presentationQueue?.length ? state.presentationQueue : null)
+  presentationIndex.set(state.presentationIndex ?? 0)
 }
 
 export function setupSyncInitResponder(): () => void {
@@ -266,5 +349,9 @@ export function setupSyncInitResponder(): () => void {
 export function setupSyncInitListener(): () => void {
   return onEvent<FullState>(EVT_SYNC_INIT, (state) => {
     applyFullState(state)
+    const win = getCurrentWebviewWindow()
+    if (win.label !== 'panel-control') {
+      void win.show()
+    }
   })
 }

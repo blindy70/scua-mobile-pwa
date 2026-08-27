@@ -8,6 +8,7 @@
   import ZonedButton from './ZonedButton.svelte'
 
   const CELL = 80
+  const LS_OPACITY = 'scua:botonera-opacity'
 
   let buttons = $state<TagButton[]>([])
   let detalleDefs = $state<DetalleDef[]>([])
@@ -17,8 +18,23 @@
   let winH = $state(600)
   let activeRecordings = $state<Map<string, number>>(new Map())
   let containerEl = $state<HTMLDivElement | null>(null)
+  let opacityLevel = $state(100)
   let scaleX = $derived(contentW > 0 ? winW / contentW : 1)
   let scaleY = $derived(contentH > 0 ? winH / contentH : 1)
+
+  function loadOpacity() {
+    try {
+      const v = parseInt(localStorage.getItem(LS_OPACITY) ?? '100', 10)
+      opacityLevel = isNaN(v) ? 100 : Math.min(100, Math.max(10, v))
+    } catch { opacityLevel = 100 }
+  }
+
+  function onStorageOpacity(e: StorageEvent) {
+    if (e.key === LS_OPACITY && e.newValue != null) {
+      const v = parseInt(e.newValue, 10)
+      if (!isNaN(v)) opacityLevel = Math.min(100, Math.max(10, v))
+    }
+  }
 
   let unlisteners: Array<() => void> = []
 
@@ -54,6 +70,9 @@
   onDestroy(() => { window.removeEventListener('keydown', preventShortcuts) })
 
   onMount(async () => {
+    loadOpacity()
+    window.addEventListener('storage', onStorageOpacity)
+
     const u1 = await listen<{
       buttons: TagButton[]
       activeRecordings: Record<string, number>
@@ -87,6 +106,7 @@
   })
 
   onDestroy(() => {
+    window.removeEventListener('storage', onStorageOpacity)
     for (const u of unlisteners) u()
   })
 
@@ -131,7 +151,7 @@
   }
 </script>
 
-<div class="w-full h-full bg-surface overflow-hidden relative" bind:this={containerEl}>
+<div class="w-full h-full bg-surface overflow-hidden relative" style="opacity: {opacityLevel / 100}" bind:this={containerEl}>
   {#if buttons.length === 0}
     <div class="flex items-center justify-center h-full text-sm text-content-muted">
       Sin botones

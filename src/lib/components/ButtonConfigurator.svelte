@@ -12,6 +12,7 @@
     editButtons = JSON.parse(JSON.stringify(buttons))
   })
   let editingIndex = $state<number | null>(null)
+  let previousMode: 'auto' | 'manual' | 'etiqueta' = 'auto'
 
   let editForm = $state({
     code: '', color: '#3b82f6', mode: 'auto' as 'auto' | 'manual' | 'etiqueta',
@@ -19,11 +20,21 @@
   })
   let linkedSet = $state<Set<string>>(new Set())
 
+  $effect(() => {
+    const m = editForm.mode
+    if (previousMode !== m) {
+      if (m === 'manual') { editForm.pre_seconds = 0; editForm.post_seconds = 0 }
+      else if (m === 'auto' && previousMode === 'manual') { editForm.pre_seconds = 3; editForm.post_seconds = 1 }
+      previousMode = m
+    }
+  })
+
   function startEdit(i: number) {
     const b = editButtons[i]
     editForm = { code: b.code, color: b.color, mode: b.mode, pre_seconds: b.pre_seconds, post_seconds: b.post_seconds, atajo: b.atajo, links: b.links }
     linkedSet = new Set<string>(JSON.parse(b.links))
     editingIndex = i
+    previousMode = b.mode
   }
 
   function toggleLink(targetId: string) {
@@ -155,21 +166,22 @@
               </select>
             </label>
           </div>
-          {#if editForm.mode === 'auto'}
+          {#if editForm.mode === 'auto' || editForm.mode === 'manual'}
             <div>
               <label class="block text-xs text-content-secondary mb-1">
                 Pre (seg)
-                <input type="number" bind:value={editForm.pre_seconds} min="0" max="30" step="0.5" class="mt-1 w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
+                <input type="number" bind:value={editForm.pre_seconds} min={editForm.mode === 'manual' ? -30 : 0} max="30" step={editForm.mode === 'manual' ? 1 : 0.5} class="mt-1 w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
               </label>
             </div>
             <div>
               <label class="block text-xs text-content-secondary mb-1">
                 Post (seg)
-                <input type="number" bind:value={editForm.post_seconds} min="0" max="30" step="0.5" class="mt-1 w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
+                <input type="number" bind:value={editForm.post_seconds} min={editForm.mode === 'manual' ? -30 : 0} max="30" step={editForm.mode === 'manual' ? 1 : 0.5} class="mt-1 w-full bg-surface-raised text-content rounded px-2 py-1.5 text-sm border border-border" />
               </label>
             </div>
-          {:else if editForm.mode === 'manual'}
-            <div class="col-span-2 text-xs text-yellow-400">Pulsa una vez para iniciar, otra para finalizar</div>
+            {#if editForm.mode === 'manual'}
+              <div class="col-span-2 text-xs text-yellow-400">Pulsa una vez para iniciar, otra para finalizar. Pre/Post ajustan el margen del evento.</div>
+            {/if}
           {:else}
             <div class="col-span-2 text-xs text-blue-400">Marca una etiqueta en el momento actual (sin video)</div>
           {/if}

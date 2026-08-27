@@ -30,5 +30,20 @@ src-tauri/gen
 # Bundled ffmpeg binaries (too large for GitHub, >100MB per file)
 src-tauri/ffmpeg-bin/
 
-# Nested external repo (ponytail)
-ponytail/
+# License key generator private keys
+keygen/keys/
+src-tauri/keys/
+
+# Residual cargo build artifacts
+target-keygen/
+
+# Impeccable tool traces (tool uninstalled)
+.agents/
+.claude/
+.impeccable/
+.github/hooks/impeccable.json
+Impeccable_CRITIQUE.md
+opencode.json
+skills-lock.json
+Plan.docx
+ponytail.md

@@ -1,0 +1,19 @@
+[package]
+name = "scua-keygen"
+version = "0.1.0"
+edition = "2021"
+description = "CLI tool for generating SCUA license keys"
+
+[[bin]]
+name = "keygen"
+path = "src/main.rs"
+
+[dependencies]
+ed25519-dalek = { version = "2", features = ["std"] }
+base32 = "0.4"
+serde_json = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+chrono = "0.4"
+uuid = { version = "1", features = ["v4"] }
+rand = "0.8"
+clap = { version = "4", features = ["derive"] }

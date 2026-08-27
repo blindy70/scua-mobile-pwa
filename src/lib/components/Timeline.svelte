@@ -3,6 +3,7 @@
   import { videoDuration, currentTime, isPlaying } from '../stores/videoStore'
   import { videoElement } from '../stores/videoRefStore'
   import { activeEventId, segmentEndTime } from '../stores/uiStore'
+  import { isLive } from '../stores/liveStore'
   import { confirm } from '@tauri-apps/plugin-dialog'
   import { saveEvent, removeEventPersist } from '../stores/persistence'
   import type { TagEvent } from '../types'
@@ -47,7 +48,7 @@
   }
 
   function seekToClientX(clientX: number) {
-    if (!rulerEl) return
+    if ($isLive || !rulerEl) return
     const rect = rulerEl.getBoundingClientRect()
     const x = clientX - rect.left
     const time = Math.max(0, Math.min($videoDuration, x / pxPerSecond()))
@@ -57,6 +58,7 @@
   }
 
   function handleRulerPointerDown(e: PointerEvent) {
+    if ($isLive) return
     e.preventDefault()
     isDraggingPlayhead = true
     seekToClientX(e.clientX)
@@ -125,28 +127,34 @@
     if (e.shiftKey) {
       e.stopPropagation()
       toggleEventSelection(event.id)
-    } else {
+      return
+    }
+    if ($isLive) {
+      // En directo no se puede saltar en el tiempo: solo resaltar el evento activo
       e.stopPropagation()
-      currentTime.set(event.start_time)
-      if (event.mode === 'etiqueta') {
-        isPlaying.set(false)
-        const el = $videoElement
-        if (el) { el.currentTime = event.start_time; el.pause() }
-      } else {
-        isPlaying.set(true)
-        activeEventId.set(event.id)
-        segmentEndTime.set(event.end_time)
-        const el = $videoElement
-        if (el) {
-          el.currentTime = event.start_time
-          try { await el.play() } catch (err) { console.error('Error al reproducir segmento:', err) }
-        }
+      activeEventId.set(event.id)
+      return
+    }
+    e.stopPropagation()
+    currentTime.set(event.start_time)
+    if (event.mode === 'etiqueta') {
+      isPlaying.set(false)
+      const el = $videoElement
+      if (el) { el.currentTime = event.start_time; el.pause() }
+    } else {
+      isPlaying.set(true)
+      activeEventId.set(event.id)
+      segmentEndTime.set(event.end_time)
+      const el = $videoElement
+      if (el) {
+        el.currentTime = event.start_time
+        try { await el.play() } catch (err) { console.error('Error al reproducir segmento:', err) }
       }
     }
   }
 
   async function playSegment(event: TagEvent) {
-    if (event.mode === 'etiqueta') return
+    if ($isLive || event.mode === 'etiqueta') return
     isPlaying.set(true)
     activeEventId.set(event.id)
     segmentEndTime.set(event.end_time)
@@ -171,6 +179,7 @@
   }
 
   function startEdgeDrag(event: TagEvent, edge: 'start' | 'end', e: MouseEvent) {
+    if ($isLive) return
     e.preventDefault()
     e.stopPropagation()
     dragEventId = event.id
@@ -195,6 +204,17 @@
   }
 
   let playheadPos = $derived(`${$currentTime * pxPerSecond()}px`)
+
+  // En directo, la vista sigue al cabezal automáticamente
+  $effect(() => {
+    if (!$isLive || !containerEl || !contentEl) return
+    const x = $currentTime * pxPerSecond()
+    const viewWidth = containerEl.clientWidth - 90
+    const viewLeft = containerEl.scrollLeft
+    if (x > viewLeft + viewWidth - 150 || x < viewLeft) {
+      containerEl.scrollLeft = Math.max(0, x - viewWidth * 0.7)
+    }
+  })
 
   interface TickMark {
     time: number

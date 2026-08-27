@@ -7,6 +7,8 @@
   import VisualButtonEditor from './VisualButtonEditor.svelte'
   import DetalleDefEditor from './DetalleDefEditor.svelte'
   import { botoneras } from '../stores/botoneraStore'
+  import { hasFullAccess } from '../stores/licenseStore'
+  import { get } from 'svelte/store'
 
   let { onBack }: { onBack: () => void } = $props()
 
@@ -170,6 +172,7 @@
   }
 
   async function exportBotonera(bot: Botonera) {
+    if (!get(hasFullAccess)) return
     try {
       const btns = await invoke<TagButton[]>('get_buttons', { botoneraId: bot.id })
       const data = JSON.stringify({ name: bot.name, buttons: btns }, null, 2)
@@ -185,6 +188,7 @@
   }
 
   async function exportBotoneraCsv(bot: Botonera) {
+    if (!get(hasFullAccess)) return
     try {
       const btns = await invoke<TagButton[]>('get_buttons', { botoneraId: bot.id })
       const header = 'code;label;accion;color;mode;pre_seconds;post_seconds;atajo;links;detalles;detalle_mode;detalle_order;detalle_zone_names;detalle_atajos'
@@ -356,14 +360,16 @@ select-none">
                     <button
                       type="button"
                       onclick={() => exportBotonera(bot)}
-                      class="px-3 py-1.5 bg-green-600 hover:bg-green-500 text-content-inverse text-xs rounded-lg transition-colors"
+                      disabled={!$hasFullAccess}
+                      class="px-3 py-1.5 bg-green-600 hover:bg-green-500 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-xs rounded-lg transition-colors"
                     >
                       JSON
                     </button>
                     <button
                       type="button"
                       onclick={() => exportBotoneraCsv(bot)}
-                      class="px-3 py-1.5 bg-cyan-700 hover:bg-cyan-600 text-content-inverse text-xs rounded-lg transition-colors"
+                      disabled={!$hasFullAccess}
+                      class="px-3 py-1.5 bg-cyan-700 hover:bg-cyan-600 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-xs rounded-lg transition-colors"
                     >
                       CSV
                     </button>
