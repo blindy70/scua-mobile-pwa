@@ -20,7 +20,7 @@
   import logo from './lib/assets/logo CALIDAD.png'
   import type { DrawingStroke } from './lib/types'
   import { videoPath } from './lib/stores/videoStore'
-  import { events, filteredEvents, selectedEventIds, selectedFilters, toggleFilter, showFavoritesOnly } from './lib/stores/eventStore'
+  import { events, filteredEvents, selectedEventIds, selectedFilters, toggleFilter, showFavoritesOnly, clearEventFilters } from './lib/stores/eventStore'
   import { currentProject, projects } from './lib/stores/projectStore'
   import type { Project, TagEvent, TagButton, Botonera, DetalleDef } from './lib/types'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from './lib/stores/botoneraStore'
@@ -141,7 +141,7 @@
     const keys = codeFilters.map(f => f.code).sort().join(',')
     if (keys !== prevCodeKeys) {
       prevCodeKeys = keys
-      selectedFilters.set(new Set())
+      clearEventFilters()
     }
   })
 
@@ -283,7 +283,7 @@
       })
     }
 
-    selectedFilters.set(new Set())
+    clearEventFilters()
   }
 
   async function handleDeleteProject(proj: Project, e: MouseEvent) {

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { events, filteredEvents, selectedFilters, detalleFilterVals, showFavoritesOnly, selectedEventIds, toggleEventSelection, removeEvent } from '../stores/eventStore'
+  import { events, filteredEvents, selectedFilters, detalleFilterVals, showFavoritesOnly, selectedEventIds, toggleEventSelection, removeEvent, pruneDetalleFilterVals } from '../stores/eventStore'
   import { videoElement } from '../stores/videoRefStore'
   import { currentTime, isPlaying } from '../stores/videoStore'
   import { activeEventId, segmentEndTime, drawingOpen, presentationQueue, presentationIndex, stopPresentation } from '../stores/uiStore'
@@ -302,6 +302,19 @@ import { isLive } from '../stores/liveStore'
     detalleOpenEventId = null
   }
 
+  function detalleOptions(sd: DetalleDef): string[] {
+    try { return JSON.parse(sd.options) as string[] } catch { return [] }
+  }
+
+  let validDetalleValues = $derived(new Map(detalleDefs.map(sd => [sd.id, new Set(detalleOptions(sd))])))
+
+  let detalleDefsLoaded = $state(false)
+  $effect(() => {
+    if (detalleDefs.length > 0) detalleDefsLoaded = true
+    if (!detalleDefsLoaded) return
+    pruneDetalleFilterVals(validDetalleValues)
+  })
+
   function toggleDetalleValueFilter(defId: string, value: string) {
     const key = `${defId}:${value}`
     detalleFilterVals.update(prev => {
@@ -386,7 +399,7 @@ import { isLive } from '../stores/liveStore'
     {#if detalleDefs.length > 0}
       <div class="pt-1 border-t border-border-light text-[10px] space-y-0.5">
         {#each detalleDefs as sd}
-          {@const opts = (() => { try { return JSON.parse(sd.options) as string[] } catch { return [] } })()}
+          {@const opts = detalleOptions(sd)}
           <div class="px-1">
             <div class="text-content-muted font-semibold uppercase tracking-wider mb-0.5 truncate">{sd.name}</div>
             <div class="flex flex-wrap gap-0.5">
@@ -587,7 +600,7 @@ import { isLive } from '../stores/liveStore'
                     {#if detalleOpenEventId === event.id}
                       <div class="absolute right-0 top-full mt-0.5 bg-surface-raised rounded shadow-lg border border-border z-50 py-1 min-w-[120px]">
                         {#each stDefs as sd (sd.id)}
-                          {@const opts = (() => { try { return JSON.parse(sd.options) as string[] } catch { return [] } })()}
+                          {@const opts = detalleOptions(sd)}
                           {@const sv = getDetalleValues(event)}
                           <div class="px-2 py-0.5 text-[9px] text-content-dim font-semibold uppercase tracking-wider">{sd.name}</div>
                           {#each opts as opt}

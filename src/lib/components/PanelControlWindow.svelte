@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { open, confirm, save } from '@tauri-apps/plugin-dialog'
   import Timeline from './Timeline.svelte'
-  import { events, addEvent, selectedFilters, toggleFilter, showFavoritesOnly } from '../stores/eventStore'
+  import { events, addEvent, selectedFilters, toggleFilter, showFavoritesOnly, clearEventFilters } from '../stores/eventStore'
   import { currentProject, projects } from '../stores/projectStore'
   import type { Project, TagEvent, TagButton, Botonera, DetalleDef } from '../types'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from '../stores/botoneraStore'
@@ -690,7 +690,7 @@
     const keys = codeFilters.map(f => f.code).sort().join(',')
     if (keys !== prevCodeKeys) {
       prevCodeKeys = keys
-      selectedFilters.set(new Set())
+      clearEventFilters()
     }
   })
 
@@ -759,7 +759,7 @@
       detalleDefs = []
     }
 
-    selectedFilters.set(new Set())
+    clearEventFilters()
     openSubWindows()
     await offerResumePosition(proj)
   }

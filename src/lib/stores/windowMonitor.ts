@@ -6,7 +6,7 @@ import { get } from 'svelte/store'
 import { publish, onEvent, EVT_WINDOW_READY, EVT_SYNC_INIT, EVT_APP_QUIT } from './syncBus'
 import { flushQueue, getPendingCount } from './persistence'
 import { currentTime, isPlaying, videoDuration, videoPath } from './videoStore'
-import { events, selectedEventIds } from './eventStore'
+import { events, selectedEventIds, selectedFilters, detalleFilterVals, showFavoritesOnly } from './eventStore'
 import { activeEventId, segmentEndTime, presentationQueue, presentationIndex } from './uiStore'
 import { currentProject } from './projectStore'
 import { selectedBotoneraId, currentBotoneraButtons } from './botoneraStore'
@@ -280,6 +280,9 @@ interface FullState {
   selectedBotoneraId: string
   currentBotoneraButtons: object[]
   selectedEventIds: string[]
+  selectedFilters: string[]
+  detalleFilterVals: string[]
+  showFavoritesOnly: boolean
   isLive: boolean
   liveRecordingActive: boolean
   liveSession: object | null
@@ -300,6 +303,9 @@ export function getFullState(): FullState {
     selectedBotoneraId: get(selectedBotoneraId),
     currentBotoneraButtons: get(currentBotoneraButtons) as object[],
     selectedEventIds: [...get(selectedEventIds)],
+    selectedFilters: [...get(selectedFilters)],
+    detalleFilterVals: [...get(detalleFilterVals)],
+    showFavoritesOnly: get(showFavoritesOnly),
     isLive: get(isLive),
     liveRecordingActive: get(liveRecordingActive),
     liveSession: get(liveSession) as object | null,
@@ -309,6 +315,9 @@ export function getFullState(): FullState {
 }
 
 export function applyFullState(state: FullState) {
+  selectedFilters.set(new Set(state.selectedFilters ?? []))
+  detalleFilterVals.set(new Set(state.detalleFilterVals ?? []))
+  showFavoritesOnly.set(!!state.showFavoritesOnly)
   const localProject = get(currentProject) as object | null
   const sameProject = !!(localProject && state.currentProject &&
     (localProject as any).id === (state.currentProject as any).id)
