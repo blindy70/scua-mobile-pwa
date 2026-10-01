@@ -26,11 +26,14 @@ import { isLive } from '../stores/liveStore'
       })
   )
 
+  let sortFavoritesByTipo = $state(false)
+
   let favoriteEvents = $derived(
     $filteredEvents
       .filter(e => e.flagged)
       .slice()
       .sort((a, b) => {
+        if (sortFavoritesByTipo) return compareFavoritesByTipo(a, b)
         const ao = a.fav_order ?? Number.MAX_SAFE_INTEGER
         const bo = b.fav_order ?? Number.MAX_SAFE_INTEGER
         if (ao !== bo) return ao - bo
@@ -45,6 +48,16 @@ import { isLive } from '../stores/liveStore'
   let hasSelectedFavorites = $derived(
     favoriteEvents.some(e => $selectedEventIds.has(e.id))
   )
+
+  function compareFavoritesByTipo(a: TagEvent, b: TagEvent): number {
+    const la = (a.label || a.code).toLocaleLowerCase('es')
+    const lb = (b.label || b.code).toLocaleLowerCase('es')
+    if (la !== lb) return la < lb ? -1 : 1
+    const da = detalleSummary(a.detalle_values).toLocaleLowerCase('es')
+    const db = detalleSummary(b.detalle_values).toLocaleLowerCase('es')
+    if (da !== db) return da < db ? -1 : 1
+    return a.start_time - b.start_time
+  }
 
   function formatDuration(s: number): string {
     if (isNaN(s) || s <= 0) return '00:00'
@@ -62,6 +75,7 @@ import { isLive } from '../stores/liveStore'
 
   function onFavPointerDown(event: TagEvent, e: PointerEvent) {
     if (e.button !== 0) return
+    if (sortFavoritesByTipo) return
     const index = favoriteEvents.findIndex(f => f.id === event.id)
     if (index < 0) return
     favPointer = { id: event.id, fromIndex: index, startX: e.clientX, startY: e.clientY, moved: false }
@@ -139,6 +153,7 @@ import { isLive } from '../stores/liveStore'
   }
 
   async function moveFavorite(event: TagEvent, dir: -1 | 1) {
+    if (sortFavoritesByTipo) return
     const ids = $selectedEventIds
     if (ids.size > 0 && ids.has(event.id)) {
       const order = favoriteEvents.slice()
@@ -479,7 +494,15 @@ import { isLive } from '../stores/liveStore'
                   {formatDuration(favoritesTotalDuration)}
                 </span>
               {/if}
-              {#if lane.id === '__favorites__' && hasSelectedFavorites}
+              {#if lane.id === '__favorites__'}
+                <button
+                  type="button"
+                  onclick={(e) => { e.stopPropagation(); sortFavoritesByTipo = !sortFavoritesByTipo }}
+                  class={`flex-shrink-0 text-[9px] px-1.5 py-0.5 rounded border font-medium transition-colors${sortFavoritesByTipo ? ' bg-purple-700 border-purple-700 text-white' : ' border-border text-content-dim hover:text-content'}`}
+                  title={sortFavoritesByTipo ? 'Ordenado por tipo de evento y detalle. Clic para volver al orden manual' : 'Ordenar favoritos por tipo de evento y luego por detalle'}
+                >⇅ Tipo</button>
+              {/if}
+              {#if lane.id === '__favorites__' && hasSelectedFavorites && !sortFavoritesByTipo}
                 {@const firstSel = favoriteEvents.find(e => $selectedEventIds.has(e.id))}
                 {@const lastSelIdx = (() => { for (let i = favoriteEvents.length - 1; i >= 0; i--) { if ($selectedEventIds.has(favoriteEvents[i].id)) return i } return -1 })()}
                 {#if firstSel}
@@ -530,10 +553,10 @@ import { isLive } from '../stores/liveStore'
                 onclick={() => { if (suppressClick) { suppressClick = false; return } handleEventClick(event) }}
                 onkeydown={(e) => { if (e.key === 'Enter') handleEventClick(event) }}
                 data-fav-index={lane.id === '__favorites__' ? idx : undefined}
-                onpointerdown={lane.id === '__favorites__' ? (e) => onFavPointerDown(event, e) : undefined}
-                onpointermove={lane.id === '__favorites__' ? onFavPointerMove : undefined}
-                onpointerup={lane.id === '__favorites__' ? onFavPointerUp : undefined}
-                onpointercancel={lane.id === '__favorites__' ? onFavPointerCancel : undefined}
+                onpointerdown={lane.id === '__favorites__' && !sortFavoritesByTipo ? (e) => onFavPointerDown(event, e) : undefined}
+                onpointermove={lane.id === '__favorites__' && !sortFavoritesByTipo ? onFavPointerMove : undefined}
+                onpointerup={lane.id === '__favorites__' && !sortFavoritesByTipo ? onFavPointerUp : undefined}
+                onpointercancel={lane.id === '__favorites__' && !sortFavoritesByTipo ? onFavPointerCancel : undefined}
                 class={`flex items-center gap-1.5 px-8 py-1 hover:bg-surface-raised cursor-pointer border-b border-border-light last:border-b-0${$selectedEventIds.has(event.id) ? ' bg-surface-raised' : ''}${$activeEventId === event.id ? ' ring-1 ring-inset ring-primary-dark bg-primary-dark/10' : ''}${dropTargetIndex === idx && favPointer?.moved && favPointer.id !== event.id ? ' border-t-2 border-t-blue-400' : ''}${favPointer?.id === event.id && favPointer.moved ? ' opacity-40 cursor-grabbing select-none' : ''}`}
               >
                 <button
@@ -558,7 +581,7 @@ import { isLive } from '../stores/liveStore'
                     <span class="text-gray-600">☆</span>
                   {/if}
                 </button>
-                {#if lane.id === '__favorites__'}
+                {#if lane.id === '__favorites__' && !sortFavoritesByTipo}
                   <span class="flex flex-col items-center flex-shrink-0 leading-none gap-px">
                     <button
                       type="button"
