@@ -70,6 +70,14 @@ export interface Project {
   result?: string
   competition?: string
   matchday?: string
+  folder_id?: string
+}
+
+export interface Folder {
+  id: string
+  name: string
+  created_at: string
+  parent_id?: string | null
 }
 
 export interface ClipExport {
@@ -92,9 +100,9 @@ export interface DrawingStroke {
   width: number
   opacity?: number
   text?: string
-  startTime?: number
-  endTime?: number
   eventId?: string
+  freezeDuration?: number
+  frameTime?: number
 }
 
 export interface DrawingAnnotation {

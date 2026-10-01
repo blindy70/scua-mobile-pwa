@@ -2,7 +2,7 @@
   import { events, filteredEvents, selectedFilters, detalleFilterVals, showFavoritesOnly, selectedEventIds, toggleEventSelection, removeEvent, pruneDetalleFilterVals } from '../stores/eventStore'
   import { videoElement } from '../stores/videoRefStore'
   import { currentTime, isPlaying } from '../stores/videoStore'
-  import { activeEventId, segmentEndTime, drawingOpen, presentationQueue, presentationIndex, stopPresentation } from '../stores/uiStore'
+  import { activeEventId, segmentEndTime, drawingOpen, presentationQueue, presentationIndex, stopPresentation, freezeActive } from '../stores/uiStore'
 import { isLive } from '../stores/liveStore'
   import { saveEvent, removeEventPersist } from '../stores/persistence'
   import { confirm } from '@tauri-apps/plugin-dialog'
@@ -273,6 +273,7 @@ import { isLive } from '../stores/liveStore'
     activeEventId.set(event.id)
     currentTime.set(event.start_time)
     segmentEndTime.set(event.end_time)
+    freezeActive.set(false)
     if (event.mode === 'etiqueta') {
       isPlaying.set(false)
       const el = $videoElement
@@ -293,9 +294,10 @@ import { isLive } from '../stores/liveStore'
     try { return JSON.parse(lane.detalles) } catch { return [] }
   }
 
-  function getDetalleDefsForEvent(code: string): DetalleDef[] {
-    const ids = getButtonDetalleDefIds(code)
-    return (detalleDefs ?? []).filter(d => ids.includes(d.id))
+  function getEditableDetalleDefs(event: TagEvent): DetalleDef[] {
+    const ids = new Set<string>(getButtonDetalleDefIds(event.code))
+    for (const defId of Object.keys(getDetalleValues(event))) ids.add(defId)
+    return (detalleDefs ?? []).filter(d => ids.has(d.id))
   }
 
   function getDetalleValues(event: TagEvent): Record<string, string> {
@@ -414,7 +416,7 @@ import { isLive } from '../stores/liveStore'
     {#if detalleDefs.length > 0}
       <div class="pt-1 border-t border-border-light text-[10px] space-y-0.5">
         {#each detalleDefs as sd}
-          {@const opts = detalleOptions(sd)}
+          {@const opts = (() => { try { return JSON.parse(sd.options) as string[] } catch { return [] } })()}
           <div class="px-1">
             <div class="text-content-muted font-semibold uppercase tracking-wider mb-0.5 truncate">{sd.name}</div>
             <div class="flex flex-wrap gap-0.5">
@@ -613,8 +615,8 @@ import { isLive } from '../stores/liveStore'
                     <div class="text-[8px] text-blue-400 truncate mt-0.5 italic">"{event.comment}"</div>
                   {/if}
                 </div>
-                {#if getDetalleDefsForEvent(event.code).length > 0}
-                  {@const stDefs = getDetalleDefsForEvent(event.code)}
+                {#if getEditableDetalleDefs(event).length > 0}
+                  {@const stDefs = getEditableDetalleDefs(event)}
                   <div class="relative flex-shrink-0">
                     <button
                       onclick={(e) => { e.stopPropagation(); detalleOpenEventId = detalleOpenEventId === event.id ? null : event.id }}

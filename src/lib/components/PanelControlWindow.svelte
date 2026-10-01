@@ -11,8 +11,9 @@
   import { selectedEventIds } from '../stores/eventStore'
   import { get } from 'svelte/store'
   import { emit, listen } from '@tauri-apps/api/event'
-  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect } from '../stores/windowMonitor'
-  import { layoutProfiles, saveProfile, deleteProfile, setLastUsedId, getProfile, type LayoutProfile, PROFILE_LABELS } from '../stores/layoutProfiles'
+  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect, ANALYSIS_WINDOWS } from '../stores/windowMonitor'
+  import { layoutProfiles, saveProfile, updateProfileRects, deleteProfile, setLastUsedId, getProfile, type LayoutProfile, PROFILE_LABELS } from '../stores/layoutProfiles'
+  import { timelineZoom, zoomForProject, saveZoomForProject } from '../stores/timelineStore'
   import { saveEvent, saveProject as persistSaveProject, deleteProjectPersist, flushQueue } from '../stores/persistence'
   import SaveErrorBadge from './SaveErrorBadge.svelte'
   import { WebviewWindow, getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
@@ -22,6 +23,7 @@
   import { publish, EVT_APP_QUIT, EVT_LIVE_FINALIZE, EVT_LIVE_DISCARD, EVT_LIVE_NUDGE, EVT_LIVE_FINALIZED } from '../stores/syncBus'
   import { hasFullAccess } from '../stores/licenseStore'
   import HelpModal from './HelpModal.svelte'
+  import VideoRelinkModal from './VideoRelinkModal.svelte'
 
   let showFilters = $state(false)
   let showNewProject = $state(false)
@@ -29,11 +31,14 @@
   let errorMsg = $state('')
   let savedFeedback = $state(false)
   let showHelp = $state(false)
+  let relinkMissingPath = $state('')
   let layoutMenuOpen = $state(false)
   let showSaveLayout = $state(false)
   let newLayoutName = $state('')
   let saveLayoutWarning = $state('')
   let layoutMenuEl = $state<HTMLDivElement | null>(null)
+  let selectedLayoutId = $state(readSelectedLayoutId())
+  let resumePos = $state<number | null>(null)
 
   let newProjectName = $state('')
   let newProjectSeason = $state('')
@@ -103,6 +108,14 @@
   $effect(() => {
     if (showNewProject) void expandForNewProjectDialog()
     else void restoreAfterNewProjectDialog()
+  })
+
+  $effect(() => {
+    if (resumePos === null) return
+    const win = getCurrentWebviewWindow()
+    try { void win.unminimize() } catch (e) { console.error('unminimize error:', e) }
+    try { void win.show() } catch (e) { console.error('show error:', e) }
+    try { void win.setFocus() } catch (e) { console.error('focus error:', e) }
   })
 
   // --- Directo (cámara) ---
@@ -349,10 +362,10 @@
         console.error(`Failed to open window ${cfg.label}:`, e)
       }
     })
-    // Aplicar geometría del perfil a ventanas ya existentes
+    // Aplicar geometría del perfil a todas las ventanas, incluida la de control
     if (selected) {
       for (const r of selected.windows) {
-        if (r.label === 'visor' || r.label === 'eventos' || r.label === 'botonera') {
+        if (r.label === 'visor' || r.label === 'eventos' || r.label === 'botonera' || r.label === 'panel-control') {
           void applyWindowRect(r.label, r)
         }
       }
@@ -360,14 +373,35 @@
   }
 
   function getSelectedLayoutId(): string {
+    return readSelectedLayoutId()
+  }
+
+  function readSelectedLayoutId(): string {
     try { return localStorage.getItem('scua:selected-layout') ?? '' } catch { return '' }
+  }
+
+  function selectLayoutId(id: string) {
+    selectedLayoutId = id
+    setLastUsedId(id)
   }
 
   function applyLayoutInPlace(profile: LayoutProfile) {
     for (const r of profile.windows) {
       void applyWindowRect(r.label, r)
     }
-    setLastUsedId(profile.id)
+    selectLayoutId(profile.id)
+    if (profile.zoom !== undefined && profile.zoom >= 1) {
+      timelineZoom.set(profile.zoom)
+    }
+  }
+
+  async function applyDefaultLayout() {
+    selectLayoutId('')
+    for (const cfg of ANALYSIS_WINDOWS) {
+      const rect = defaultWindowRect(cfg.label)
+      if (rect) await applyWindowRect(cfg.label, rect)
+    }
+    layoutMenuOpen = false
   }
 
   async function handleSaveLayout() {
@@ -378,8 +412,8 @@
     }
     saveLayoutWarning = ''
     const rects = await captureWindowRects(PROFILE_LABELS)
-    const profile = saveProfile(newLayoutName.trim(), rects)
-    setLastUsedId(profile.id)
+    const profile = saveProfile(newLayoutName.trim(), rects, get(timelineZoom))
+    selectLayoutId(profile.id)
     newLayoutName = ''
     showSaveLayout = false
     layoutMenuOpen = false
@@ -387,6 +421,19 @@
 
   function handleDeleteLayout(id: string) {
     deleteProfile(id)
+    selectedLayoutId = readSelectedLayoutId()
+  }
+
+  async function handleUpdateLayout(id: string) {
+    const profile = getProfile(id)
+    if (!profile) return
+    const ok = await confirm(`¿Actualizar la disposición "${profile.name}" con la configuración actual (tamaños de ventana y zoom)?`, { title: 'Actualizar disposición', kind: 'warning' })
+    if (!ok) return
+    const rects = await captureWindowRects(PROFILE_LABELS)
+    const updated = updateProfileRects(id, rects, get(timelineZoom))
+    if (updated) selectLayoutId(updated.id)
+    layoutMenuOpen = false
+    saveLayoutWarning = ''
   }
 
   async function closeSubWindows() {
@@ -658,6 +705,14 @@
     listen<{ button: TagButton; detalle_values?: Record<string, string> }>('botonera:click', (ev) => {
       handleTag(ev.payload.button, ev.payload.detalle_values)
     }).then(u => cleanups.push(u))
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      e.preventDefault()
+      isPlaying.update(v => !v)
+    }
+    window.addEventListener('keydown', onKey)
+    cleanups.push(() => window.removeEventListener('keydown', onKey))
     await loadProjects()
   })
 
@@ -722,6 +777,11 @@
     currentProj = proj
     currentProject.set(proj)
     videoPath.set(proj.video_path)
+    try {
+      if (proj.video_path && !(await invoke<boolean>('path_exists', { path: proj.video_path }))) {
+        relinkMissingPath = proj.video_path
+      }
+    } catch {}
 
     const liveProj = proj.source_type === 'live'
     isLive.set(liveProj)
@@ -734,6 +794,8 @@
 
     try { sessionStorage.setItem('currentProjId', proj.id) } catch {}
     try { localStorage.setItem('scua:lastProjectId', proj.id) } catch {}
+
+    timelineZoom.set(zoomForProject(proj.id))
 
     try {
       const evts = await invoke<TagEvent[]>('get_events', { projectId: proj.id })
@@ -766,6 +828,7 @@
 
   async function saveProject() {
     if (!currentProj) return
+    saveZoomForProject(currentProj.id, get(timelineZoom))
     persistSaveProject(currentProj)
   }
 
@@ -786,6 +849,7 @@
   function saveSessionPosition() {
     try {
       if (!currentProj || currentProj.source_type !== 'file' || get(isLive)) return
+      saveZoomForProject(currentProj.id, get(timelineZoom))
       const t = get(currentTime)
       if (!isFinite(t) || t < 1) return
       localStorage.setItem(`scua:lastpos:${currentProj.id}`, String(Math.floor(t)))
@@ -799,12 +863,22 @@
       localStorage.removeItem(`scua:lastpos:${proj.id}`)
       const pos = raw ? parseFloat(raw) : NaN
       if (!isFinite(pos) || pos < 3) return
-      const resume = await confirm(
-        `La sesión anterior terminó en ${fmtPos(pos)}.\n\n¿Posicionar el vídeo en ese punto?`,
-        { title: 'Reanudar análisis', okLabel: 'Continuar ahí', cancelLabel: 'Desde el principio' },
-      )
-      if (resume) currentTime.set(pos)
+      const win = getCurrentWebviewWindow()
+      try { await win.unminimize() } catch (e) { console.error('unminimize error:', e) }
+      try { await win.show() } catch (e) { console.error('show error:', e) }
+      try { await win.setFocus() } catch (e) { console.error('focus error:', e) }
+      resumePos = pos
     } catch {}
+  }
+
+  function resumeContinue() {
+    if (resumePos === null) return
+    currentTime.set(resumePos)
+    resumePos = null
+  }
+
+  function resumeRestart() {
+    resumePos = null
   }
 
   async function handleDeleteProject(proj: Project, e: MouseEvent) {
@@ -880,6 +954,7 @@
 
   async function goHome() {
     if (!(await resolveActiveLiveOnExit())) return
+    markAllAnalysisClosing()
     await closeSubWindows()
     clearRecordingState()
     try { sessionStorage.removeItem('currentProjId') } catch {}
@@ -888,7 +963,7 @@
   }
 
   async function openExportWindow() {
-    const cfg = { label: 'exportar', title: 'SCUA - Exportar', w: 640, h: 680, x: 300, y: 80 }
+    const cfg = { label: 'exportar', title: 'SCUA - Exportar', w: 680, h: 860, x: 300, y: 80 }
     try {
       const existing = await WebviewWindow.getByLabel(cfg.label)
       if (existing) { await existing.setFocus(); return }
@@ -950,7 +1025,7 @@
           <button
             type="button"
             onclick={() => { layoutMenuOpen = !layoutMenuOpen }}
-            title="Disposiciones de ventanas"
+            title="Elegir la disposición de las ventanas de análisis"
             class="px-3 py-1.5 bg-surface-raised hover:bg-surface-hover text-content-secondary text-sm rounded-lg transition-colors"
           >
             Disposición
@@ -958,37 +1033,79 @@
           {#if layoutMenuOpen}
             <div
               bind:this={layoutMenuEl}
-              class="absolute right-0 mt-1.5 w-64 bg-surface-alt border border-border rounded-lg shadow-xl z-50 p-2 space-y-1"
+              class="absolute right-0 mt-1.5 w-64 bg-surface-alt border border-border rounded-lg shadow-xl z-50 p-2 flex flex-col gap-1 max-h-[70vh]"
             >
               <button
                 type="button"
                 onclick={() => { showSaveLayout = true; saveLayoutWarning = ''; layoutMenuOpen = false }}
-                class="w-full text-left px-2 py-1.5 text-sm text-content hover:bg-surface-hover rounded transition-colors"
+                class="w-full shrink-0 text-left px-2 py-1.5 text-sm text-content hover:bg-surface-hover rounded transition-colors"
               >
                 Guardar disposición actual como…
               </button>
-              {#if $layoutProfiles.length > 0}
-                <div class="border-t border-border my-1"></div>
-                <span class="block px-2 pt-1 pb-1 text-[10px] text-content-muted">Disposiciones guardadas</span>
-                {#each $layoutProfiles as p (p.id)}
-                  <div class="flex items-center gap-1 group">
-                    <button
-                      type="button"
-                      onclick={() => { applyLayoutInPlace(p); layoutMenuOpen = false }}
-                      title="Aplicar esta disposición"
-                      class="flex-1 text-left px-2 py-1.5 text-sm text-content hover:bg-surface-hover rounded transition-colors truncate"
-                    >
-                      {p.name}
-                    </button>
-                    <button
-                      type="button"
-                      onclick={() => handleDeleteLayout(p.id)}
-                      title="Eliminar disposición"
-                      class="text-red-400 hover:text-red-300 text-xs px-1.5 opacity-0 group-hover:opacity-100 transition-opacity"
-                    >&#10005;</button>
-                  </div>
-                {/each}
+              {#if $layoutProfiles.some(p => p.id === selectedLayoutId)}
+                {@const ap = $layoutProfiles.find(p => p.id === selectedLayoutId)}
+                <button
+                  type="button"
+                  onclick={() => handleUpdateLayout(ap?.id ?? '')}
+                  title="Guardar los cambios actuales en esta disposición"
+                  class="w-full shrink-0 text-left px-2 py-1.5 text-sm text-content hover:bg-surface-hover rounded transition-colors"
+                >
+                  Actualizar «{ap?.name}» con la actual
+                </button>
               {/if}
+              <div class="border-t border-border my-1 shrink-0"></div>
+              <span class="block shrink-0 px-2 pt-1 pb-1 text-[10px] text-content-muted">Disposiciones</span>
+              <div class="flex-1 min-h-0 overflow-y-auto flex flex-col gap-1">
+              <div class="flex items-center gap-1 group">
+                <button
+                  type="button"
+                  onclick={() => applyDefaultLayout()}
+                  title="Volver a la disposición por defecto"
+                  class="flex-1 text-left px-2 py-1.5 text-sm rounded transition-colors truncate"
+                  class:bg-surface-hover={selectedLayoutId === ''}
+                  class:text-content={selectedLayoutId === ''}
+                  class:text-content-secondary={selectedLayoutId !== ''}
+                  class:hover:bg-surface-hover={selectedLayoutId !== ''}
+                >
+                  Predeterminada
+                </button>
+                {#if selectedLayoutId === ''}
+                  <span class="text-primary text-xs pr-1" title="Disposición activa">&#10003;</span>
+                {/if}
+              </div>
+              {#each $layoutProfiles as p (p.id)}
+                {@const isActive = p.id === selectedLayoutId}
+                <div class="flex items-center gap-1 group">
+                  <button
+                    type="button"
+                    onclick={() => { applyLayoutInPlace(p); layoutMenuOpen = false }}
+                    title={isActive ? 'Disposición activa' : 'Aplicar esta disposición'}
+                    class="flex-1 text-left px-2 py-1.5 text-sm rounded transition-colors truncate"
+                    class:bg-surface-hover={isActive}
+                    class:text-content={isActive}
+                    class:text-content-secondary={!isActive}
+                    class:hover:bg-surface-hover={!isActive}
+                  >
+                    {p.name}
+                  </button>
+                  {#if isActive}
+                    <span class="text-primary text-xs" title="Disposición activa">&#10003;</span>
+                  {/if}
+                  <button
+                    type="button"
+                    onclick={() => handleUpdateLayout(p.id)}
+                    title="Guardar cambios en esta disposición"
+                    class="text-primary hover:text-primary-hover text-xs px-1.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                  >&#9998;</button>
+                  <button
+                    type="button"
+                    onclick={() => handleDeleteLayout(p.id)}
+                    title="Eliminar disposición"
+                    class="text-red-400 hover:text-red-300 text-xs px-1.5 opacity-0 group-hover:opacity-100 transition-opacity"
+                  >&#10005;</button>
+                </div>
+              {/each}
+              </div>
             </div>
           {/if}
         </div>
@@ -1014,6 +1131,30 @@
             <div class="flex gap-2 justify-end">
               <button type="button" onclick={() => { showSaveLayout = false; newLayoutName = '' }} class="px-3 py-1.5 text-sm bg-surface-raised hover:bg-surface-hover rounded transition-colors">Cancelar</button>
               <button type="button" onclick={handleSaveLayout} disabled={!newLayoutName.trim()} class="px-3 py-1.5 text-sm bg-primary hover:bg-primary-hover text-content-inverse rounded transition-colors disabled:opacity-40">Guardar</button>
+            </div>
+          </div>
+        </div>
+      {/if}
+      {#if resumePos !== null}
+        <div
+          class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-[70]"
+          role="presentation"
+          onmousedown={(e) => { if (e.target === e.currentTarget) resumeRestart() }}
+        >
+          <div class="bg-surface-alt rounded-xl shadow-2xl w-96 p-5 space-y-4" role="presentation" onmousedown={(e) => e.stopPropagation()}>
+            <h3 class="text-sm font-semibold text-content">Reanudar análisis</h3>
+            <p class="text-sm text-content-secondary leading-relaxed">
+              La sesión anterior terminó en <span class="text-content font-semibold">{fmtPos(resumePos)}</span>.
+              <br />
+              ¿Posicionar el vídeo en ese punto?
+            </p>
+            <div class="flex gap-2">
+              <button type="button" onclick={resumeContinue} class="flex-1 py-2 px-3 text-sm bg-primary hover:bg-primary-hover text-content-inverse rounded-lg transition-colors">
+                Continuar ahí
+              </button>
+              <button type="button" onclick={resumeRestart} class="flex-1 py-2 px-3 text-sm bg-surface-raised hover:bg-surface-hover text-content rounded-lg transition-colors">
+                Desde el principio
+              </button>
             </div>
           </div>
         </div>
@@ -1523,6 +1664,8 @@
 {/if}
 
 <HelpModal show={showHelp} section="analysis" onclose={() => showHelp = false} />
+
+<VideoRelinkModal open={relinkMissingPath !== ''} missingPath={relinkMissingPath} onclose={() => relinkMissingPath = ''} />
 
 <style>
   :global(body) {

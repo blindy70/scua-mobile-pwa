@@ -174,8 +174,11 @@
   async function exportBotonera(bot: Botonera) {
     if (!get(hasFullAccess)) return
     try {
-      const btns = await invoke<TagButton[]>('get_buttons', { botoneraId: bot.id })
-      const data = JSON.stringify({ name: bot.name, buttons: btns }, null, 2)
+      const [btns, defs] = await Promise.all([
+        invoke<TagButton[]>('get_buttons', { botoneraId: bot.id }),
+        invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: bot.id }),
+      ])
+      const data = JSON.stringify({ name: bot.name, buttons: btns, detalleDefs: defs }, null, 2)
       const path = await save({
         defaultPath: `${bot.name}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -222,6 +225,9 @@
       }
       const bot = await invoke<Botonera>('create_botonera', { name: data.name })
       await invoke('save_buttons', { botoneraId: bot.id, buttons: data.buttons })
+      if (Array.isArray(data.detalleDefs)) {
+        await invoke('save_detalle_defs', { botoneraId: bot.id, defs: data.detalleDefs })
+      }
       await loadBotoneras()
     } catch (e) {
       console.error('Failed to import botonera:', e)

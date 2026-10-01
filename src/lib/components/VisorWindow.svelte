@@ -5,9 +5,7 @@
   import VideoPlayer from './VideoPlayer.svelte'
   import DrawingOverlay from './DrawingOverlay.svelte'
   import { currentProject } from '../stores/projectStore'
-  import { activeEventId, drawingOpen } from '../stores/uiStore'
-  import { currentTime } from '../stores/videoStore'
-  import { filteredEvents } from '../stores/eventStore'
+  import { activeEventId, drawingOpen, projectStrokes } from '../stores/uiStore'
   import { saveDrawing } from '../stores/persistence'
   import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener } from '../stores/windowMonitor'
   import type { DrawingStroke } from '../types'
@@ -51,14 +49,12 @@
         try {
           const json = await invoke<string | null>('get_drawing', { projectId: projId })
           drawingStrokes = json ? JSON.parse(json) : []
+          projectStrokes.set(drawingStrokes)
         } catch {
           drawingStrokes = []
+          projectStrokes.set([])
         }
         if ($activeEventId === aeId && $drawingOpen) {
-          const ev = $filteredEvents.find(e => e.id === aeId)
-          if (ev && $currentTime >= ev.end_time - 0.05) {
-            currentTime.set(ev.start_time)
-          }
           showDrawing = true
         }
       })()
@@ -76,6 +72,7 @@
   async function handleDrawingSave(strokes: DrawingStroke[]) {
     if (!$currentProject) return
     drawingStrokes = strokes
+    projectStrokes.set(strokes)
     saveDrawing($currentProject.id, JSON.stringify(strokes))
     showDrawing = false
     drawingOpen.set(false)

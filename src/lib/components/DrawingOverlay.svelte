@@ -4,9 +4,9 @@
   import { join } from '@tauri-apps/api/path'
   import { save, confirm as dialogConfirm } from '@tauri-apps/plugin-dialog'
   import type { DrawingStroke, DrawingPoint } from '../types'
-  import { currentTime, videoDuration, videoPath } from '../stores/videoStore'
+  import { currentTime, videoDuration, videoPath, isPlaying } from '../stores/videoStore'
   import { videoElement } from '../stores/videoRefStore'
-  import { activeEventId } from '../stores/uiStore'
+  import { activeEventId, freezeActive } from '../stores/uiStore'
   import { filteredEvents } from '../stores/eventStore'
   import { hasFullAccess } from '../stores/licenseStore'
   import { get } from 'svelte/store'
@@ -47,6 +47,7 @@
   let currentWidth = $state(3)
   let currentOpacity = $state(1)
   let globalLayerOpacity = $state(1)
+  let currentFreezeDuration = $state(4)
   let isDrawing = $state(false)
   let startPoint: DrawingPoint | null = $state(null)
   let previewStroke: DrawingPoint[] = $state([])
@@ -75,14 +76,6 @@
   // curved-arrow
   let arrowPts = $state<DrawingPoint[]>([])
 
-  // timeline state
-  let timelineDragType = $state<'start' | 'end' | 'move' | null>(null)
-  let timelineDragIdx = $state<number | null>(null)
-  let timelineSeeking = $state(false)
-  let timelineMarkers = $state<{ time: number; label: string }[]>([])
-  let zoomStart = $state(0)
-  let zoomEnd = $state(0)
-
   const ERASER_THRESHOLD = 0.025
   const HIT_THRESHOLD = 0.025
 
@@ -108,18 +101,50 @@
     untrack(() => drawVersion++)
   }
 
-  function getStrokeTimes(): { startTime: number; endTime: number; eventId?: string } {
-    const now = $currentTime
-    const aeId = $activeEventId
-    if (aeId) {
-      const ev = $filteredEvents.find(e => e.id === aeId)
-      if (ev) {
-        const startTime = Math.max(ev.start_time, Math.min(now, ev.end_time - 0.1))
-        return { startTime, endTime: ev.end_time, eventId: aeId }
-      }
+  const FRAME_TOLERANCE = 0.1
+
+  function getStrokeMeta(): { eventId?: string; freezeDuration: number; frameTime?: number } {
+    return {
+      eventId: $activeEventId ?? undefined,
+      freezeDuration: currentFreezeDuration,
+      frameTime: videoEl ? videoEl.currentTime : undefined,
     }
-    const defaultEnd = Math.max(now + 3, $videoDuration > 0 ? Math.min(now + 3, $videoDuration) : now + 3)
-    return { startTime: now, endTime: Math.max(now + 0.1, defaultEnd) }
+  }
+
+  // Navegación dentro del evento congelado: permite avanzar/retroceder sobre el
+  // frame del video (sin salir del modo congelado) para dibujar en distintos
+  // momentos de un mismo evento.
+  function activeEvent(): (typeof $filteredEvents)[number] | undefined {
+    return $filteredEvents.find(e => e.id === $activeEventId)
+  }
+
+  function seekWithinEvent(t: number) {
+    if (!videoEl) return
+    const ev = activeEvent()
+    if (!ev) return
+    const clamped = Math.min(ev.end_time, Math.max(ev.start_time, t))
+    videoEl.currentTime = clamped
+    currentTime.set(clamped)
+    videoEl.pause()
+  }
+
+  function stepFrame(delta: number) {
+    if (!videoEl) return
+    const frameDur = 1 / 30
+    seekWithinEvent(videoEl.currentTime + delta * frameDur)
+  }
+
+  function formatEventMs(t: number, base: number): string {
+    const s = Math.max(0, t - base)
+    const m = Math.floor(s / 60)
+    const sec = (s % 60).toFixed(0).padStart(2, '0')
+    return `${m}:${sec}`
+  }
+
+  function togglePlayback() {
+    if (!videoEl) return
+    if (videoEl.paused) videoEl.play().catch(() => {})
+    else videoEl.pause()
   }
 
   function dist(a: DrawingPoint, b: DrawingPoint) {
@@ -266,14 +291,14 @@
 
   function finishAngle() {
     if (anglePoints.length < 3) return
-    const { startTime, endTime, eventId } = getStrokeTimes()
+    const { eventId, freezeDuration, frameTime } = getStrokeMeta()
     const stroke: DrawingStroke = {
       tool: 'angle',
       points: [...anglePoints],
       color: currentColor,
       width: currentWidth,
       opacity: currentOpacity < 1 ? currentOpacity : undefined,
-      startTime, endTime, eventId,
+      eventId, freezeDuration, frameTime,
     }
     redoStack = []
     strokes = [...strokes, stroke]
@@ -283,7 +308,7 @@
 
   function finishCurvedArrow(endPt: DrawingPoint) {
     if (arrowPts.length < 1) return
-    const { startTime, endTime, eventId } = getStrokeTimes()
+    const { eventId, freezeDuration, frameTime } = getStrokeMeta()
     const start = arrowPts[0]
     const mid = { x: (start.x + endPt.x) / 2, y: (start.y + endPt.y) / 2 }
     const dx = endPt.x - start.x, dy = endPt.y - start.y
@@ -295,7 +320,7 @@
       color: currentColor,
       width: currentWidth,
       opacity: currentOpacity < 1 ? currentOpacity : undefined,
-      startTime, endTime, eventId,
+      eventId, freezeDuration, frameTime,
     }
     redoStack = []
     strokes = [...strokes, stroke]
@@ -391,30 +416,30 @@
     if (!isDrawing || currentTool === 'eraser' || currentTool === 'select') return
     isDrawing = false
 
-    const { startTime, endTime, eventId } = getStrokeTimes()
+    const { eventId, freezeDuration, frameTime } = getStrokeMeta()
     let finalStroke: DrawingStroke | null = null
 
     if (currentTool === 'pen') {
       if (currentStroke.length < 2) return
-      finalStroke = { tool: 'pen', points: currentStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, startTime, endTime, eventId }
+      finalStroke = { tool: 'pen', points: currentStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'highlighter') {
       if (currentStroke.length < 2) return
-      finalStroke = { tool: 'highlighter', points: currentStroke, color: '#ffff00', width: Math.max(currentWidth, 6), opacity: 0.3, startTime, endTime, eventId }
+      finalStroke = { tool: 'highlighter', points: currentStroke, color: '#ffff00', width: Math.max(currentWidth, 6), opacity: 0.3, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'line') {
       if (previewStroke.length < 2) return
-      finalStroke = { tool: 'line', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, startTime, endTime, eventId }
+      finalStroke = { tool: 'line', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'arrow') {
       if (previewStroke.length < 2) return
-      finalStroke = { tool: 'arrow', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, startTime, endTime, eventId }
+      finalStroke = { tool: 'arrow', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'circle' || currentTool === 'circle-center') {
       if (previewStroke.length < 2) return
-      finalStroke = { tool: 'circle', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, startTime, endTime, eventId }
+      finalStroke = { tool: 'circle', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'rectangle') {
       if (previewStroke.length < 2) return
-      finalStroke = { tool: 'rectangle', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, startTime, endTime, eventId }
+      finalStroke = { tool: 'rectangle', points: previewStroke, color: currentColor, width: currentWidth, opacity: currentOpacity < 1 ? currentOpacity : undefined, eventId, freezeDuration, frameTime }
     } else if (currentTool === 'spotlight') {
       if (previewStroke.length < 2) return
-      finalStroke = { tool: 'spotlight', points: previewStroke, color: currentColor, width: currentWidth, startTime, endTime, eventId }
+      finalStroke = { tool: 'spotlight', points: previewStroke, color: currentColor, width: currentWidth, eventId, freezeDuration, frameTime }
     }
 
     if (finalStroke) {
@@ -431,14 +456,14 @@
 
   function handleDblClick(e: MouseEvent) {
     if (currentTool === 'polygon' && polygonPoints.length >= 3) {
-      const { startTime, endTime, eventId } = getStrokeTimes()
+      const { eventId, freezeDuration, frameTime } = getStrokeMeta()
       const stroke: DrawingStroke = {
         tool: 'polygon',
         points: [...polygonPoints],
         color: currentColor,
         width: currentWidth,
         opacity: currentOpacity < 1 ? currentOpacity : undefined,
-        startTime, endTime, eventId,
+        eventId, freezeDuration, frameTime,
       }
       redoStack = []
       strokes = [...strokes, stroke]
@@ -453,7 +478,7 @@
       textInputValue = ''
       return
     }
-    const { startTime, endTime, eventId } = getStrokeTimes()
+    const { eventId, freezeDuration, frameTime } = getStrokeMeta()
     const stroke: DrawingStroke = {
       tool: 'text',
       points: [textInputPos],
@@ -461,7 +486,7 @@
       width: currentWidth,
       text: textInputValue.trim(),
       opacity: currentOpacity < 1 ? currentOpacity : undefined,
-      startTime, endTime, eventId,
+      eventId, freezeDuration, frameTime,
     }
     redoStack = []
     strokes = [...strokes, stroke]
@@ -480,16 +505,13 @@
 
     ctx.clearRect(0, 0, w, h)
 
-    const now = overrideTime ?? $currentTime
     const spotlights: { stroke: DrawingStroke; alpha: number }[] = []
     for (let i = 0; i < strokes.length; i++) {
       const stroke = strokes[i]
-      if ($activeEventId && stroke.eventId && stroke.eventId !== $activeEventId) continue
+      if (stroke.eventId !== $activeEventId) continue
+      if (stroke.frameTime === undefined) continue
+      if (Math.abs(stroke.frameTime - $currentTime) > FRAME_TOLERANCE) continue
       let alpha = 1
-      const st = stroke.startTime
-      const et = stroke.endTime
-      if (st !== undefined && now < st) continue
-      if (et !== undefined && now > et) continue
       if (alpha <= 0) continue
       if (stroke.tool === 'spotlight') {
         spotlights.push({ stroke, alpha })
@@ -810,10 +832,12 @@
 
   function handleSave() {
     onSave(strokes)
+    freezeActive.set(false)
     onClose()
   }
 
   function handleClose() {
+    freezeActive.set(false)
     onClose()
   }
 
@@ -886,154 +910,145 @@
     const tempDir = await invoke<string>('get_app_temp_dir')
 
     try {
-      // Determine event range for trimming
-      const aeId = $activeEventId
-      let eventStart = 0
-      let eventEnd = dur
-      if (aeId) {
-        const ev = $filteredEvents.find(e => e.id === aeId)
-        if (ev) {
-          eventStart = ev.start_time
-          eventEnd = ev.end_time
-        }
+      // El video exportado debe ser el evento activo completo, con sus dibujos
+      // y sus pausas de congelado en los frames dibujados.
+      const ev = activeEvent()
+      if (!ev) {
+        alert('Selecciona un evento para exportar su video con dibujos.')
+        return
       }
+      const exportStart = ev.start_time
+      const exportEnd = ev.end_time
 
-      // Collect time boundaries within event range (no fade for export — sharp transitions)
-      const boundarySet = new Set<number>()
-      boundarySet.add(eventStart)
-      boundarySet.add(eventEnd)
+      // Agrupar trazos por frame exacto (evento + frameTime), solo del evento
+      // activo. Cada frame con dibujos genera un congelado durante N segundos.
+      const byFrame = new Map<string, { time: number; strokes: DrawingStroke[] }>()
       for (const s of strokes) {
-        if ($activeEventId && s.eventId && s.eventId !== $activeEventId) continue
-        const st = s.startTime !== undefined ? Math.max(s.startTime, eventStart) : eventStart
-        const et = s.endTime !== undefined ? Math.min(s.endTime, eventEnd) : eventEnd
-        if (st < eventEnd && et > eventStart) {
-          boundarySet.add(Math.round(st * 10) / 10)
-          boundarySet.add(Math.round(et * 10) / 10)
-        }
+        if (s.eventId !== ev.id || s.frameTime === undefined) continue
+        if (s.frameTime < exportStart - 0.05 || s.frameTime >= exportEnd) continue
+        const key = `${s.eventId}:${s.frameTime}`
+        const entry = byFrame.get(key) ?? { time: s.frameTime, strokes: [] as DrawingStroke[] }
+        entry.strokes.push(s)
+        byFrame.set(key, entry)
       }
-      const times = [...boundarySet].filter(t => t >= eventStart && t <= eventEnd).sort((a, b) => a - b)
-
-       // Single video-resolution canvas
-       const outCanvas = document.createElement('canvas')
-       outCanvas.width = vw
-       outCanvas.height = vh
-       const outCtx = outCanvas.getContext('2d')
-       if (!outCtx) throw new Error('No se pudo crear el canvas de renderizado')
-
-        interface Segment { overlay_path: string; start_time: number; end_time: number }
-        const segments: Segment[] = []
-        let segIndex = 0
-
-        const { offsetX, offsetY, drawW, drawH, elW, elH } = getVideoDisplayRect()
-        const vidScaleX = vw / drawW
-        const vidScaleY = vh / drawH
-
-        function projectToVideo(stroke: DrawingStroke): DrawingStroke {
-          const pts = stroke.points.map(p => ({
-            x: (p.x * elW - offsetX) * vidScaleX / vw,
-            y: (p.y * elH - offsetY) * vidScaleY / vh,
-          }))
-          return { ...stroke, points: pts }
-        }
-
-        for (let i = 0; i < times.length - 1; i++) {
-          const segStart = times[i]
-          const segEnd = times[i + 1]
-          if (segEnd - segStart < 0.05) continue
-          const mid = (segStart + segEnd) / 2
-
-          const hasStrokes = strokes.some(s => {
-            if ($activeEventId && s.eventId && s.eventId !== $activeEventId) return false
-            const st = s.startTime ?? 0
-            const et = s.endTime ?? Infinity
-            return st <= mid && et >= mid
-          })
-          if (!hasStrokes) continue
-
-          outCtx.clearRect(0, 0, vw, vh)
-
-          const activeSpotlights: { projected: DrawingStroke; alpha: number }[] = []
-
-          for (const s of strokes) {
-            if ($activeEventId && s.eventId && s.eventId !== $activeEventId) continue
-            const st = s.startTime ?? 0
-            const et = s.endTime ?? Infinity
-            if (st > mid || et < mid) continue
-
-            let alpha = 1
-            if (st <= mid && mid < st + 0.2) {
-              alpha = (mid - st) / 0.2
-              if (alpha < 0.05) alpha = 0.05
-            }
-            if (et >= mid && mid > et - 0.2) {
-              alpha = Math.min(alpha, Math.max(0, (et - mid) / 0.2))
-            }
-            if (alpha <= 0) continue
-
-            const projected = projectToVideo(s)
-            if (s.tool === 'spotlight') {
-              activeSpotlights.push({ projected, alpha })
-            } else {
-              drawStroke(outCtx, projected, vw, vh, alpha * globalLayerOpacity)
-            }
-          }
-
-          if (activeSpotlights.length > 0) {
-            const maxAlpha = Math.max(...activeSpotlights.map(s => s.alpha))
-            outCtx.save()
-            outCtx.globalAlpha = maxAlpha * 0.5 * globalLayerOpacity
-            outCtx.fillStyle = '#000000'
-            outCtx.fillRect(0, 0, vw, vh)
-            outCtx.globalCompositeOperation = 'destination-out'
-            for (const { projected, alpha: fadeAlpha } of activeSpotlights) {
-              const cx = projected.points[0].x * vw, cy = projected.points[0].y * vh
-              const px = projected.points[1].x * vw, py = projected.points[1].y * vh
-              const r = Math.sqrt((px - cx) ** 2 + (py - cy) ** 2)
-              outCtx.globalAlpha = fadeAlpha
-              outCtx.beginPath()
-              outCtx.arc(cx, cy, Math.max(r, 10), 0, Math.PI * 2)
-              outCtx.fill()
-            }
-            outCtx.restore()
-          }
-
-          const blob = await new Promise<Blob>((resolve, reject) => {
-            outCanvas.toBlob(b => {
-              if (b) resolve(b)
-              else reject(new Error('toBlob devolvió null'))
-            }, 'image/png')
-          })
-          const buf = await blob.arrayBuffer()
-          const bytes = new Uint8Array(buf)
-          const chunkSize = 0x8000
-          let binary = ''
-          for (let j = 0; j < bytes.length; j += chunkSize) {
-            binary += String.fromCharCode(...bytes.subarray(j, j + chunkSize))
-          }
-          const base64 = btoa(binary)
-          const segPath = await join(tempDir, `drawing_overlay_${projectId}_seg${segIndex++}.png`)
-          await invoke('write_base64_file', { path: segPath, base64 })
-          segments.push({ overlay_path: segPath, start_time: Math.max(0, segStart - eventStart), end_time: Math.max(0, segEnd - eventStart) })
-        }
-
-      if (segments.length === 0) {
-        alert('No hay dibujos que exportar en el rango de tiempo del evento.')
+      const frames = [...byFrame.values()].sort((a, b) => a.time - b.time)
+      if (frames.length === 0) {
+        alert('No hay dibujos asociados a frames dentro del evento para exportar.')
         return
       }
 
-      const TIMEOUT_MS = 120_000
+      const outCanvas = document.createElement('canvas')
+      outCanvas.width = vw
+      outCanvas.height = vh
+      const outCtx = outCanvas.getContext('2d')
+      if (!outCtx) throw new Error('No se pudo crear el canvas de renderizado')
+
+      const { offsetX, offsetY, drawW, drawH, elW, elH } = getVideoDisplayRect()
+      const vidScaleX = vw / drawW
+      const vidScaleY = vh / drawH
+
+      function projectToVideo(stroke: DrawingStroke): DrawingStroke {
+        const pts = stroke.points.map(p => ({
+          x: (p.x * elW - offsetX) * vidScaleX / vw,
+          y: (p.y * elH - offsetY) * vidScaleY / vh,
+        }))
+        return { ...stroke, points: pts }
+      }
+
+      function commitOverlay(strokeList: DrawingStroke[], out: CanvasRenderingContext2D) {
+        const activeSpotlights: { projected: DrawingStroke }[] = []
+        for (const s of strokeList) {
+          const projected = projectToVideo(s)
+          if (s.tool === 'spotlight') activeSpotlights.push({ projected })
+          else drawStroke(out, projected, vw, vh, 1 * globalLayerOpacity)
+        }
+        if (activeSpotlights.length > 0) {
+          out.save()
+          out.globalAlpha = 0.5 * globalLayerOpacity
+          out.fillStyle = '#000000'
+          out.fillRect(0, 0, vw, vh)
+          out.globalCompositeOperation = 'destination-out'
+          for (const { projected } of activeSpotlights) {
+            const cx = projected.points[0].x * vw, cy = projected.points[0].y * vh
+            const px = projected.points[1].x * vw, py = projected.points[1].y * vh
+            const r = Math.sqrt((px - cx) ** 2 + (py - cy) ** 2)
+            out.beginPath()
+            out.arc(cx, cy, Math.max(r, 10), 0, Math.PI * 2)
+            out.fill()
+          }
+          out.restore()
+        }
+      }
+
+      function waitForFrame(el: HTMLVideoElement, target: number): Promise<void> {
+        return new Promise((resolve) => {
+          if (el.readyState >= 2 && Math.abs(el.currentTime - target) < 0.1) {
+            resolve()
+            return
+          }
+          const onSeeked = () => { el.removeEventListener('seeked', onSeeked); resolve() }
+          el.addEventListener('seeked', onSeeked)
+          setTimeout(() => { el.removeEventListener('seeked', onSeeked); resolve() }, 1000)
+        })
+      }
+
+      async function canvasToBase64(): Promise<string> {
+        const blob = await new Promise<Blob>((resolve, reject) => {
+          outCanvas.toBlob(b => { if (b) resolve(b); else reject(new Error('toBlob devolvió null')) }, 'image/png')
+        })
+        const buf = await blob.arrayBuffer()
+        const bytes = new Uint8Array(buf)
+        const chunkSize = 0x8000
+        let binary = ''
+        for (let j = 0; j < bytes.length; j += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(j, j + chunkSize))
+        }
+        return btoa(binary)
+      }
+
+      interface FreezeSeg { overlay_path: string; start_time: number; freeze_duration: number }
+      const segments: FreezeSeg[] = []
+      let segIndex = 0
+
+      videoEl.pause()
+
+      for (const frame of frames) {
+        const freezeDur = Math.max(2, ...frame.strokes.map(s => s.freezeDuration ?? 4))
+
+        videoEl.currentTime = frame.time
+        await waitForFrame(videoEl, frame.time)
+
+        // El PNG del congelado debe ser un frame completo y opaco (el fotograma
+        // del video en ese instante + los dibujos). Si fuera transparente, al
+        // pasarlo a yuv420p en ffmpeg las zonas sin dibujo saldrían en negro.
+        outCtx.clearRect(0, 0, vw, vh)
+        outCtx.drawImage(videoEl, 0, 0, vw, vh)
+        commitOverlay(frame.strokes, outCtx)
+
+        const base64 = await canvasToBase64()
+        const segPath = await join(tempDir, `drawing_freeze_${projectId}_${segIndex++}.png`)
+        await invoke('write_base64_file', { path: segPath, base64 })
+        segments.push({ overlay_path: segPath, start_time: frame.time, freeze_duration: freezeDur })
+      }
+
+      if (segments.length === 0) {
+        alert('No hay dibujos asociados a frames para exportar.')
+        return
+      }
+
+      const TIMEOUT_MS = 300_000
       const result = await Promise.race([
-        invoke<string>('export_video_overlay_segments', {
+        invoke<string>('export_video_freeze', {
           videoPath: vp,
           overlays: segments,
+          startTime: exportStart,
+          endTime: exportEnd,
           outputPath,
-          videoStartTime: eventStart,
-          videoEndTime: eventEnd,
           outputWidth: vw,
           outputHeight: vh,
         }),
         new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('La exportación excedió el tiempo límite (2 min).')), TIMEOUT_MS)
+          setTimeout(() => reject(new Error('La exportación excedió el tiempo límite (5 min).')), TIMEOUT_MS)
         ),
       ])
 
@@ -1042,100 +1057,6 @@
       console.error('Export video failed:', e)
       alert(`Error al exportar video: ${e}`)
     }
-  }
-
-  function timelinePointerDown(e: PointerEvent) {
-    if (!canvasEl || !videoEl) return
-    const rect = canvasEl.getBoundingClientRect()
-    const tlRect = getTimelineRect()
-    if (!tlRect) return
-    const tx = e.clientX - tlRect.left
-    const tw = tlRect.width
-    const range = zoomEnd - zoomStart
-    if (range <= 0) return
-
-    for (let i = strokes.length - 1; i >= 0; i--) {
-      const s = strokes[i]
-      const st = Math.max(s.startTime ?? zoomStart, zoomStart)
-      const et = Math.min(s.endTime ?? zoomEnd, zoomEnd)
-      const lx = ((st - zoomStart) / range) * tw
-      const rx = ((et - zoomStart) / range) * tw
-      if (Math.abs(tx - lx) < 6) {
-        timelineDragType = 'start'
-        timelineDragIdx = i
-        ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-        return
-      }
-      if (Math.abs(tx - rx) < 6) {
-        timelineDragType = 'end'
-        timelineDragIdx = i
-        ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-        return
-      }
-      if (tx >= lx + 6 && tx <= rx - 6) {
-        timelineDragType = 'move'
-        timelineDragIdx = i
-        ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-        selectedStrokeIdx = i
-        drawVersion++
-        return
-      }
-    }
-    // Click on empty timeline area — seek and start drag
-    timelineSeeking = true
-    ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
-    const t = Math.max(zoomStart, Math.min(zoomEnd, zoomStart + (tx / tw) * range))
-    videoEl.currentTime = Math.round(t * 10) / 10
-  }
-
-  function timelinePointerMove(e: PointerEvent) {
-    if ((timelineDragIdx === null || !timelineDragType) && !timelineSeeking) return
-    if (!canvasEl || !videoEl) return
-    const tlRect = getTimelineRect()
-    if (!tlRect) return
-    const tx = e.clientX - tlRect.left
-    const tw = tlRect.width
-    const range = zoomEnd - zoomStart
-    if (range <= 0) return
-    let t = Math.max(zoomStart, Math.min(zoomEnd, zoomStart + (tx / tw) * range))
-    t = Math.round(t * 10) / 10
-
-    videoEl.currentTime = t
-
-    if (timelineDragIdx === null || !timelineDragType) return
-    const idx = timelineDragIdx
-    strokes = strokes.map((s, i) => {
-      if (i !== idx) return s
-      const st = s.startTime ?? zoomStart
-      const et = s.endTime ?? zoomEnd
-      if (timelineDragType === 'start') return { ...s, startTime: Math.min(Math.max(t, zoomStart), et - 0.1) }
-      if (timelineDragType === 'end') return { ...s, endTime: Math.max(Math.min(t, zoomEnd), st + 0.1) }
-      if (timelineDragType === 'move') {
-        const dur = et - st
-        const newSt = Math.max(zoomStart, Math.min(t, zoomEnd - dur))
-        return { ...s, startTime: newSt, endTime: Math.min(newSt + dur, zoomEnd) }
-      }
-      return s
-    })
-    drawVersion++
-  }
-
-  function timelinePointerUp() {
-    timelineDragType = null
-    timelineDragIdx = null
-    timelineSeeking = false
-  }
-
-  function getTimelineRect(): DOMRect | null {
-    const el = document.querySelector('.drawing-timeline')
-    if (!el) return null
-    return el.getBoundingClientRect()
-  }
-
-  function formatTime(sec: number): string {
-    const m = Math.floor(sec / 60)
-    const s = Math.floor(sec % 60)
-    return `${m}:${s.toString().padStart(2, '0')}`
   }
 
   const colors = ['#ff0000', '#00ff00', '#0000ff', '#ffff00', '#ff00ff', '#00ffff', '#000000']
@@ -1155,8 +1076,9 @@
   })
 
   $effect(() => {
-    if (enabled && canvasEl && videoEl) {
+    if (canvasEl && videoEl) {
       resize()
+      if (ro) ro.disconnect()
       ro = new ResizeObserver(() => resize())
       ro.observe(videoEl)
       return () => {
@@ -1165,65 +1087,6 @@
       }
     }
   })
-
-  $effect(() => {
-    const aeId = $activeEventId
-    if (aeId) {
-      const ev = $filteredEvents.find(e => e.id === aeId)
-      if (ev) {
-        zoomStart = ev.start_time
-        zoomEnd = ev.end_time
-      }
-    } else {
-      const dur = $videoDuration
-      if (dur > 0) {
-        zoomStart = 0
-        zoomEnd = dur
-      }
-    }
-  })
-
-  function zoomIn() {
-    const dur = $videoDuration
-    if (dur <= 0) return
-    const center = (zoomStart + zoomEnd) / 2
-    const range = zoomEnd - zoomStart
-    const newRange = Math.max(range / 2, 1)
-    zoomStart = Math.max(0, center - newRange / 2)
-    zoomEnd = Math.min(dur, center + newRange / 2)
-    if (zoomEnd - zoomStart < newRange) {
-      if (zoomStart === 0) zoomEnd = Math.min(dur, newRange)
-      else zoomStart = Math.max(0, zoomEnd - newRange)
-    }
-  }
-
-  function zoomOut() {
-    const dur = $videoDuration
-    if (dur <= 0) return
-    const center = (zoomStart + zoomEnd) / 2
-    const range = zoomEnd - zoomStart
-    const newRange = Math.min(range * 2, dur)
-    zoomStart = Math.max(0, center - newRange / 2)
-    zoomEnd = Math.min(dur, center + newRange / 2)
-    if (zoomEnd - zoomStart < newRange) {
-      if (zoomStart === 0) zoomEnd = dur
-      else zoomStart = 0
-    }
-  }
-
-  function zoomFit() {
-    const aeId = $activeEventId
-    if (aeId) {
-      const ev = $filteredEvents.find(e => e.id === aeId)
-      if (ev) {
-        zoomStart = ev.start_time
-        zoomEnd = ev.end_time
-        return
-      }
-    }
-    zoomStart = 0
-    zoomEnd = $videoDuration
-  }
 </script>
 
 <svelte:window onkeydown={handleKeydown} ondblclick={handleDblClick} />
@@ -1332,6 +1195,18 @@
           step="5"
         />
       </div>
+      <div class="flex gap-1 bg-surface-alt/90 rounded-lg p-1.5 items-center">
+        <span class="text-[10px] text-content-dim px-1" title="Duración de congelado de este frame">⏸ este frame: {currentFreezeDuration}s</span>
+        <input
+          type="range"
+          min="2"
+          max="15"
+          bind:value={currentFreezeDuration}
+          class="w-16 h-1 accent-primary"
+          step="1"
+          title="Duración de congelado (2-15s)"
+        />
+      </div>
       {#if selectedStrokeIdx !== null}
         <div class="flex gap-1 bg-surface-alt/90 rounded-lg p-1.5 items-center">
           <button onclick={deleteSelected} class="px-2 py-0.5 bg-red-700 hover:bg-red-600 text-content-inverse text-xs rounded">
@@ -1367,57 +1242,41 @@
       </button>
     </div>
 
-    {#if $videoDuration > 0}
-      <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div
-        class="drawing-timeline absolute bottom-12 left-2 right-2 h-8 bg-surface-alt/80 rounded-lg z-30 cursor-pointer overflow-hidden"
-        onpointerdown={timelinePointerDown}
-        onpointermove={timelinePointerMove}
-        onpointerup={timelinePointerUp}
-      >
-        {#each strokes as stroke, i}
-          {#if !($activeEventId && stroke.eventId && stroke.eventId !== $activeEventId)}
-          {@const st = Math.max(stroke.startTime ?? 0, zoomStart)}
-          {@const et = Math.min(stroke.endTime ?? $videoDuration, zoomEnd)}
-          {@const range = zoomEnd - zoomStart}
-          {@const leftPct = range > 0 ? ((st - zoomStart) / range) * 100 : 0}
-          {@const widthPct = range > 0 ? ((et - st) / range) * 100 : 0}
-          {#if widthPct > 0.05}
-            <div
-              class="absolute top-1 bottom-1 rounded cursor-grab"
-              class:ring-2:ring-cyan-400={selectedStrokeIdx === i}
-              style="left: {leftPct}%; width: {widthPct}%; min-width: 16px; background: {stroke.color}; opacity: 0.7;"
-              title="{formatTime(st)} - {formatTime(et)}"
-            >
-              <div class="absolute left-0 top-0 bottom-0 w-1.5 bg-white/30 rounded-l cursor-ew-resize"></div>
-              <div class="absolute right-0 top-0 bottom-0 w-1.5 bg-white/30 rounded-r cursor-ew-resize"></div>
-            </div>
-          {/if}
-          {/if}
-        {/each}
-        <!-- 1-second tick marks -->
-        {#each { length: Math.ceil(zoomEnd) - Math.floor(zoomStart) } as _, i}
-          {@const tickTime = Math.floor(zoomStart) + i + 1}
-          {#if tickTime > zoomStart && tickTime < zoomEnd}
-            {@const leftPct = ((tickTime - zoomStart) / (zoomEnd - zoomStart)) * 100}
-            <div class="absolute top-0 bottom-0 pointer-events-none z-0" style="left: {leftPct}%">
-              <div class="w-px h-2 bg-black" style="margin-top: 2px;"></div>
-              <span class="absolute text-[7px] text-black font-medium" style="top: 3px; left: 2px; white-space: nowrap;">{formatTime(tickTime)}</span>
-            </div>
-          {/if}
-        {/each}
-        <!-- current position marker -->
-        <div class="absolute top-0 bottom-0 w-0.5 bg-white z-10 pointer-events-none" style="left: {zoomEnd - zoomStart > 0 ? (($currentTime - zoomStart) / (zoomEnd - zoomStart)) * 100 : 0}%;"></div>
-        <!-- zoom range indicator -->
-        <div class="absolute top-0.5 right-1 flex gap-0.5 z-20">
-          <button onclick={(e) => { e.stopPropagation(); zoomIn() }} class="w-4 h-4 bg-surface-raised hover:bg-surface-hover text-content text-[10px] rounded leading-none flex items-center justify-center" title="Acercar">+</button>
-          <button onclick={(e) => { e.stopPropagation(); zoomOut() }} class="w-4 h-4 bg-surface-raised hover:bg-surface-hover text-content text-[10px] rounded leading-none flex items-center justify-center" title="Alejar">−</button>
-          <button onclick={(e) => { e.stopPropagation(); zoomFit() }} class="w-4 h-4 bg-surface-raised hover:bg-surface-hover text-content text-[10px] rounded leading-none flex items-center justify-center" title="Ajustar">⟷</button>
+    {#if $activeEventId}
+      {@const ev = activeEvent()}
+      {#if ev}
+        <div class="absolute bottom-14 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 bg-surface-alt/90 rounded-lg shadow-lg">
+          <button
+            onclick={() => stepFrame(-1)}
+            class="px-1.5 py-0.5 bg-surface-raised hover:bg-surface-hover text-content text-xs rounded transition-colors"
+            title="Frame anterior"
+          >◀</button>
+          <button
+            onclick={togglePlayback}
+            class="w-7 h-7 flex items-center justify-center bg-primary hover:bg-primary-dark text-content-inverse text-xs rounded transition-colors"
+            title="Reproducir / Pausar"
+          >
+            {#if $isPlaying}⏸{:else}▶{/if}
+          </button>
+          <button
+            onclick={() => stepFrame(1)}
+            class="px-1.5 py-0.5 bg-surface-raised hover:bg-surface-hover text-content text-xs rounded transition-colors"
+            title="Frame siguiente"
+          >▶</button>
+          <input
+            type="range"
+            min={ev.start_time}
+            max={ev.end_time}
+            value={$currentTime}
+            step="0.033"
+            class="w-40 h-1 accent-primary cursor-pointer"
+            oninput={(e) => { const v = parseFloat((e.target as HTMLInputElement).value); seekWithinEvent(v) }}
+          />
+          <span class="text-[10px] text-content-dim tabular-nums whitespace-nowrap">
+            {formatEventMs($currentTime, ev.start_time)} / {formatEventMs(ev.end_time, ev.start_time)}
+          </span>
         </div>
-        <!-- time labels -->
-        <div class="absolute bottom-0 left-0 text-[8px] text-content-muted pointer-events-none">{formatTime(zoomStart)}</div>
-        <div class="absolute bottom-0 right-0 text-[8px] text-content-muted pointer-events-none">{formatTime(zoomEnd)}</div>
-      </div>
+      {/if}
     {/if}
 
     <div class="absolute bottom-2 left-1/2 -translate-x-1/2 flex gap-2 z-30">

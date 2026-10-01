@@ -22,16 +22,18 @@
   import { videoPath } from './lib/stores/videoStore'
   import { events, filteredEvents, selectedEventIds, selectedFilters, toggleFilter, showFavoritesOnly, clearEventFilters } from './lib/stores/eventStore'
   import { currentProject, projects } from './lib/stores/projectStore'
-  import type { Project, TagEvent, TagButton, Botonera, DetalleDef } from './lib/types'
+  import type { Project, TagEvent, TagButton, Botonera, DetalleDef, Folder } from './lib/types'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from './lib/stores/botoneraStore'
   import { floatingBotoneraOpen } from './lib/stores/floatingStore'
-  import { activeEventId, segmentEndTime } from './lib/stores/uiStore'
+  import { activeEventId, segmentEndTime, projectStrokes } from './lib/stores/uiStore'
   import { setupMainWindowQuitHandler, setupBackgroundFlush, closeWindowMarked, defaultWindowRect } from './lib/stores/windowMonitor'
-  import { layoutProfiles, getProfiles, getProfile, setLastUsedId } from './lib/stores/layoutProfiles'
+  import { getProfile } from './lib/stores/layoutProfiles'
+  import { timelineZoom, zoomForProject, saveZoomForProject } from './lib/stores/timelineStore'
   import { EVT_PROJECTS_OPEN } from './lib/stores/syncBus'
   import { saveProject as persistProject, saveDrawing, deleteProjectPersist } from './lib/stores/persistence'
   import { refreshLicense, isBlocked, hasFullAccess } from './lib/stores/licenseStore'
   import SaveErrorBadge from './lib/components/SaveErrorBadge.svelte'
+  import VideoRelinkModal from './lib/components/VideoRelinkModal.svelte'
 
   let label = $state('')
   try { label = getCurrentWebviewWindow().label } catch {}
@@ -74,6 +76,7 @@
     prevScreen = screen
   })
   let showExport = $state(false)
+  let relinkMissingPath = $state('')
   let openMenu = $state<string | null>(null)
   let showVersionDialog = $state(false)
   let appVersion = $state('')
@@ -86,7 +89,6 @@
   let showExportBotonerasDialog = $state(false)
   let exportSelectedProjectIds = $state(new Set<string>())
   let exportSelectedBotoneraIds = $state(new Set<string>())
-  let showSelectLayoutDialog = $state(false)
   let pendingAnalysisStarted = $state(false)
 
   let timelineHeight = $state(180)
@@ -100,6 +102,19 @@
   let newProjectName = $state('')
   let newProjectSeason = $state('')
   let newProjectComments = $state('')
+  let newProjectFolder = $state('')
+  let folders = $state<Folder[]>([])
+  let folderOptions = $derived.by(() => {
+    const opts: { id: string; name: string; depth: number }[] = []
+    const visit = (parentId: string | null, depth: number) => {
+      for (const f of folders.filter(f => (f.parent_id ?? null) === parentId)) {
+        opts.push({ id: f.id, name: f.name, depth })
+        visit(f.id, depth + 1)
+      }
+    }
+    visit(null, 0)
+    return opts
+  })
   let projectList = $state<Project[]>([])
   let currentProj = $state<Project | null>(null)
   let errorMsg = $state('')
@@ -157,6 +172,7 @@
   onMount(async () => {
     flushCleanup = setupBackgroundFlush()
     await loadProjects()
+    await loadFolders()
     setupMainWindowQuitHandler()
     try { appVersion = await getVersion() } catch {}
     await refreshLicense()
@@ -175,24 +191,10 @@
   function navigate(target: string) {
     if (target === 'analysis') {
       if (get(isBlocked)) return
-      const profiles = getProfiles()
-      if (profiles.length > 0) {
-        showSelectLayoutDialog = true
-      } else {
-        openAnalysisWindows()
-      }
+      openAnalysisWindows()
     } else if (target === 'projects' || target === 'botoneras') {
       screen = target
     }
-  }
-
-  function applySelectedLayout(id: string) {
-    if (id) {
-      setLastUsedId(id)
-      try { localStorage.setItem('scua:selected-layout', id) } catch {}
-    }
-    showSelectLayoutDialog = false
-    openAnalysisWindows()
   }
 
   async function loadProjects() {
@@ -203,6 +205,23 @@
     } catch (e) {
       console.error('Failed to load projects:', e)
     }
+  }
+
+  async function loadFolders() {
+    try {
+      folders = await invoke<Folder[]>('get_folders')
+    } catch (e) {
+      console.error('Failed to load folders:', e)
+    }
+  }
+
+  function openNewProjectDialog() {
+    newProjectName = ''
+    newProjectSeason = ''
+    newProjectComments = ''
+    newProjectFolder = ''
+    loadFolders()
+    showNewProject = true
   }
 
   async function createNewProject() {
@@ -223,6 +242,7 @@
       season: newProjectSeason.trim() || undefined,
       comments: newProjectComments.trim() || undefined,
       source_type: 'file',
+      folder_id: newProjectFolder || undefined,
     }
 
     try {
@@ -233,6 +253,7 @@
       newProjectName = ''
       newProjectSeason = ''
       newProjectComments = ''
+      newProjectFolder = ''
     } catch (e) {
       errorMsg = `Error: ${e}`
     }
@@ -242,8 +263,15 @@
     currentProj = proj
     currentProject.set(proj)
     videoPath.set(proj.video_path)
+    try {
+      if (proj.video_path && !(await invoke<boolean>('path_exists', { path: proj.video_path }))) {
+        relinkMissingPath = proj.video_path
+      }
+    } catch {}
     try { sessionStorage.setItem('currentProjId', proj.id) } catch {}
     try { localStorage.setItem('scua:lastProjectId', proj.id) } catch {}
+
+    timelineZoom.set(zoomForProject(proj.id))
 
     try {
       const evts = await invoke<TagEvent[]>('get_events', { projectId: proj.id })
@@ -305,6 +333,7 @@
       try {
         const json = await invoke<string | null>('get_drawing', { projectId: currentProj.id })
         drawingStrokes = json ? JSON.parse(json) : []
+        projectStrokes.set(drawingStrokes)
       } catch {}
     }
     showDrawing = !showDrawing
@@ -340,12 +369,14 @@
   async function handleDrawingSave(strokes: DrawingStroke[]) {
     if (!currentProj) return
     drawingStrokes = strokes
+    projectStrokes.set(strokes)
     saveDrawing(currentProj.id, JSON.stringify(strokes))
     showDrawing = false
   }
 
   async function saveProject() {
     if (!currentProj) return
+    saveZoomForProject(currentProj.id, get(timelineZoom))
     persistProject(currentProj)
   }
 
@@ -396,6 +427,7 @@
         if (!(await confirm(`Ya existe un proyecto llamado "${data.project.name}". ¿Importar de todas formas?`))) return
       }
       data.project.id = crypto.randomUUID()
+      data.project.folder_id = undefined
       await invoke('create_project', { project: data.project })
       for (const evt of data.events) {
         evt.project_id = data.project.id
@@ -424,9 +456,15 @@
       if (!path) return
       const content = await invoke<string>('read_file', { path })
       const data = JSON.parse(content)
-      if (!data.name || !Array.isArray(data.buttons)) return
-      const bot = await invoke<Botonera>('create_botonera', { name: data.name })
-      await invoke('save_buttons', { botoneraId: bot.id, buttons: data.buttons })
+      const items = Array.isArray(data) ? data : [data]
+      for (const item of items) {
+        if (!item.name || !Array.isArray(item.buttons)) continue
+        const bot = await invoke<Botonera>('create_botonera', { name: item.name })
+        await invoke('save_buttons', { botoneraId: bot.id, buttons: item.buttons })
+        if (Array.isArray(item.detalleDefs)) {
+          await invoke('save_detalle_defs', { botoneraId: bot.id, defs: item.detalleDefs })
+        }
+      }
     } catch (e) {
       console.error('Failed to import botonera:', e)
     }
@@ -438,8 +476,11 @@
       const bList = await invoke<Botonera[]>('get_botoneras')
       if (bList.length === 0) return
       const bot = bList[0]
-      const btns = await invoke<TagButton[]>('get_buttons', { botoneraId: bot.id })
-      const data = JSON.stringify({ name: bot.name, buttons: btns }, null, 2)
+      const [btns, defs] = await Promise.all([
+        invoke<TagButton[]>('get_buttons', { botoneraId: bot.id }),
+        invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: bot.id }),
+      ])
+      const data = JSON.stringify({ name: bot.name, buttons: btns, detalleDefs: defs }, null, 2)
       const path = await save({
         defaultPath: `${bot.name}.json`,
         filters: [{ name: 'JSON', extensions: ['json'] }],
@@ -487,26 +528,29 @@
   }
 
   async function openAnalysisWindows() {
-    const selectedId = getSelectedLayoutId()
-    const selected = getProfile(selectedId)
-    const rect = selected?.windows.find(r => r.label === 'panel-control') ?? defaultWindowRect('panel-control')
-    const cfg = { label: 'panel-control', title: 'SCUA - Análisis', url: '/', w: rect?.w ?? 1280, h: rect?.h ?? 280, x: rect?.x ?? 0, y: rect?.y ?? 740 }
+    const rect = selectedLayoutRect('panel-control')
     try {
-      const existing = await WebviewWindow.getByLabel(cfg.label)
-      if (existing) { await closeWindowMarked(cfg.label); return }
-      new WebviewWindow(cfg.label, {
-        url: cfg.url,
-        title: cfg.title,
-        width: cfg.w,
-        height: cfg.h,
-        x: cfg.x,
-        y: cfg.y,
+      const win = new WebviewWindow('panel-control', {
+        url: '/',
+        title: 'SCUA - Análisis',
+        width: rect?.w ?? 1280,
+        height: rect?.h ?? 280,
+        x: rect?.x ?? 0,
+        y: rect?.y ?? 740,
         decorations: true,
         resizable: true,
       })
+      win.once('tauri://created', () => {
+        void win.setFocus()
+      })
     } catch (e) {
-      console.error(`Failed to open window ${cfg.label}:`, e)
+      console.error(`Failed to open window panel-control:`, e)
     }
+  }
+
+  function selectedLayoutRect(label: string) {
+    const selected = getProfile(getSelectedLayoutId())
+    return selected?.windows.find(r => r.label === label) ?? defaultWindowRect(label)
   }
 
   function getSelectedLayoutId(): string {
@@ -522,15 +566,19 @@
         return
       }
       try { localStorage.setItem('scua:open-project', proj.id) } catch {}
-      new WebviewWindow('panel-control', {
+      const rect = selectedLayoutRect('panel-control')
+      const win = new WebviewWindow('panel-control', {
         url: '/',
         title: 'SCUA - Análisis',
-        width: 1280,
-        height: 280,
-        x: 0,
-        y: 740,
+        width:  rect?.w ?? 1280,
+        height: rect?.h ?? 280,
+        x:      rect?.x ?? 0,
+        y:      rect?.y ?? 740,
         decorations: true,
         resizable: true,
+      })
+      win.once('tauri://created', () => {
+        void win.setFocus()
       })
     } catch (e) {
       console.error('Failed to open project for analysis:', e)
@@ -551,8 +599,11 @@
       const selected = bList.filter(b => ids.includes(b.id))
       const data = []
       for (const bot of selected) {
-        const btns = await invoke<TagButton[]>('get_buttons', { botoneraId: bot.id })
-        data.push({ name: bot.name, buttons: btns })
+        const [btns, defs] = await Promise.all([
+          invoke<TagButton[]>('get_buttons', { botoneraId: bot.id }),
+          invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: bot.id }),
+        ])
+        data.push({ name: bot.name, buttons: btns, detalleDefs: defs })
       }
       await invoke('write_export_file', { path, content: JSON.stringify(data, null, 2) })
     } catch (e) {
@@ -570,7 +621,7 @@
     {#each [loadedWindow] as C}
       {#if C}<C />{/if}
     {/each}
-  </div>{:else if label === 'visor' || label === 'eventos' || label === 'botonera' || label === 'panel-control' || label === 'exportar'}
+  </div>  {:else if label === 'visor' || label === 'eventos' || label === 'botonera' || label === 'panel-control' || label === 'exportar'}
   {#each [loadedWindow] as C}
     {#if C}<C />{/if}
   {/each}
@@ -634,7 +685,7 @@
           >Archivo</button>
           {#if openMenu === 'archivo'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showNewProject = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Nuevo Proyecto</button>
+              <button onclick={() => { openMenu = null; openNewProjectDialog() }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Nuevo Proyecto</button>
               <button onclick={() => { openMenu = null; showOpenProjectDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Abrir Proyecto</button>
               <button onclick={async () => { openMenu = null; await saveProjectWithFeedback() }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Guardar</button>
               <hr class="border-border my-1">
@@ -697,7 +748,7 @@
           >Archivo</button>
           {#if openMenu === 'archivo'}
             <div class="absolute top-full left-0 mt-0.5 bg-surface-alt border border-border rounded shadow-xl z-50 py-1 min-w-[160px]">
-              <button onclick={() => { openMenu = null; showNewProject = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Nuevo Proyecto</button>
+              <button onclick={() => { openMenu = null; openNewProjectDialog() }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Nuevo Proyecto</button>
               <button onclick={async () => { openMenu = null; await importProjectFromMenu(); await loadProjects() }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Importar Proyecto</button>
               <button onclick={() => { openMenu = null; showExportProjectsDialog = true }} class="block w-full text-left px-3 py-1.5 hover:bg-surface-hover whitespace-nowrap">Exportar Proyecto</button>
               <hr class="border-border my-1">
@@ -815,7 +866,7 @@
 
         <button
           type="button"
-          onclick={() => showNewProject = true}
+          onclick={() => openNewProjectDialog()}
           class="px-3 py-1.5 bg-primary hover:bg-primary-hover text-content-inverse text-sm rounded-lg transition-colors"
         >
           + Nuevo
@@ -998,6 +1049,20 @@
             ></textarea>
           </div>
 
+          <div>
+            <label for="projectFolder" class="block text-sm text-content-secondary mb-1">Carpeta <span class="text-content-muted">(opcional)</span></label>
+            <select
+              id="projectFolder"
+              bind:value={newProjectFolder}
+              class="w-full bg-surface-raised text-content rounded-lg px-3 py-2 border border-border text-sm"
+            >
+              <option value="">Sin carpeta</option>
+              {#each folderOptions as o (o.id)}
+                <option value={o.id}>{'\u00A0\u00A0'.repeat(o.depth)}{o.name}</option>
+              {/each}
+            </select>
+          </div>
+
           {#if errorMsg}
             <p class="text-red-400 text-xs">{errorMsg}</p>
           {/if}
@@ -1093,6 +1158,8 @@
 
 <ExportManager show={showExport} onclose={() => { showExport = false; loadProjects() }} botoneraCodes={codeFilters} {detalleDefs} />
 
+<VideoRelinkModal open={relinkMissingPath !== ''} missingPath={relinkMissingPath} onclose={() => relinkMissingPath = ''} />
+
 {#if showVersionDialog}
   <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showVersionDialog = false }}>
     <div class="bg-surface-alt rounded-xl shadow-2xl w-[380px] p-6" role="presentation" onmousedown={(e) => e.stopPropagation()}>
@@ -1106,26 +1173,6 @@
       <p class="text-sm text-content-secondary">Sports Competition Unit Analyzer</p>
       <p class="text-xs text-content-muted mt-2">Aplicación para etiquetado y análisis de video deportivo.</p>
       <button onclick={() => showVersionDialog = false} class="w-full mt-4 py-2 bg-primary hover:bg-primary-hover text-content-inverse rounded-lg text-sm transition-colors">Cerrar</button>
-    </div>
-  </div>
-{/if}
-
-{#if showSelectLayoutDialog}
-  <div class="fixed inset-0 bg-surface-video/60 flex items-center justify-center z-50" role="presentation" onmousedown={(e) => { if (e.target === e.currentTarget) showSelectLayoutDialog = false }}>
-    <div class="bg-surface-alt rounded-xl shadow-2xl w-[380px] p-6" role="presentation" onmousedown={(e) => e.stopPropagation()}>
-      <h2 class="text-lg font-semibold text-content mb-1">Elegir disposición</h2>
-      <p class="text-xs text-content-muted mb-4">Selecciona la disposición de ventanas para el análisis.</p>
-      <div class="space-y-1 max-h-64 overflow-auto">
-        {#each $layoutProfiles as p (p.id)}
-          <button
-            type="button"
-            onclick={() => applySelectedLayout(p.id)}
-            class="block w-full text-left px-3 py-2 hover:bg-surface-raised rounded-lg transition-colors text-sm text-content"
-          >{p.name}</button>
-        {/each}
-      </div>
-      <button type="button" onclick={() => applySelectedLayout('')} class="w-full mt-2 py-2 bg-surface-raised hover:bg-surface-hover text-content rounded-lg text-sm transition-colors">Disposición estándar</button>
-      <button type="button" onclick={() => showSelectLayoutDialog = false} class="w-full mt-2 py-2 bg-surface-raised hover:bg-surface-hover text-content-dim rounded-lg text-sm transition-colors">Cancelar</button>
     </div>
   </div>
 {/if}

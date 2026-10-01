@@ -75,7 +75,7 @@
 
   function handleAtajoCapture(e: KeyboardEvent) {
     e.preventDefault()
-    editForm.atajo = e.key
+    editForm.atajo = e.key === ' ' ? '' : e.key
   }
 
   function getLinkedLabels(btn: TagButton): string {

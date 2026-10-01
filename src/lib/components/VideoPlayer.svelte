@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import { videoPath, videoDuration, currentTime, isPlaying, volume } from '../stores/videoStore'
   import { videoElement } from '../stores/videoRefStore'
-import { segmentEndTime, activeEventId, presentationQueue, presentationIndex, stopPresentation } from '../stores/uiStore'
+import { segmentEndTime, activeEventId, presentationQueue, presentationIndex, stopPresentation, freezeActive, projectStrokes, drawingOpen } from '../stores/uiStore'
 import { filteredEvents, events } from '../stores/eventStore'
 import { get } from 'svelte/store'
   import { isLive, liveRecordingActive, liveSession } from '../stores/liveStore'
@@ -36,7 +36,7 @@ import { get } from 'svelte/store'
     } catch { return fallback }
   }
 
-  const SEEK_STEPS = [1, 2, 3, 4, 5]
+  const SEEK_STEPS = [1, 2, 3, 4, 5, 10, 20, 30]
   const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2]
 
   let seekStep = $state(loadStoredNumber('scua:seek-step', 5, SEEK_STEPS))
@@ -131,6 +131,97 @@ import { get } from 'svelte/store'
     }
     const timer = setInterval(check, 50)
     return () => clearInterval(timer)
+  })
+
+  // --- Congelación (freeze-frame) por frame con dibujos ---
+  let freezeCountdown = $state(0)
+  let freezeTimer: ReturnType<typeof setInterval> | null = null
+  let triggeredFreezeTimes = new Set<number>()
+  let freezeEventId: string | null = null
+
+  function freezePointsFor(aEventId: string): { time: number; dur: number }[] {
+    const map = new Map<number, number>()
+    for (const s of $projectStrokes) {
+      if (s.eventId !== aEventId || s.frameTime === undefined) continue
+      map.set(s.frameTime, Math.max(map.get(s.frameTime) ?? 0, s.freezeDuration ?? 4))
+    }
+    return [...map.entries()]
+      .map(([time, dur]) => ({ time, dur }))
+      .sort((a, b) => a.time - b.time)
+  }
+
+  function resumeFromFreeze() {
+    if (freezeTimer) { clearInterval(freezeTimer); freezeTimer = null }
+    freezeCountdown = 0
+    freezeActive.set(false)
+    if (videoEl) videoEl.play().catch(() => {})
+  }
+
+  function triggerFreeze(startTime: number, duration: number) {
+    if (!videoEl) return
+    videoEl.currentTime = startTime
+    currentTime.set(startTime)
+    videoEl.pause()
+    isPlaying.set(false)
+    freezeActive.set(true)
+    freezeCountdown = duration
+    if (freezeTimer) clearInterval(freezeTimer)
+    freezeTimer = setInterval(() => {
+      freezeCountdown -= 0.1
+      if (freezeCountdown <= 0) {
+        resumeFromFreeze()
+      }
+    }, 100)
+  }
+
+  // Auto-congelado durante la reproducción: congela en cada frame con dibujos
+  // del evento activo (tanto en modo visionado como mientras se dibuja), con su
+  // propia duración, y reanuda desde ese mismo frame.
+  let prevDrawingOpen = false
+  $effect(() => {
+    if (!videoEl || $isLive) return
+    if ($drawingOpen && !prevDrawingOpen) {
+      // Al ABRIR el modo dibujo, permite volver a congelar los frames dibujados
+      // aunque ya se hubieran visto antes (sesión nueva de dibujo).
+      freezeEventId = null
+      triggeredFreezeTimes = new Set()
+    }
+    prevDrawingOpen = $drawingOpen
+    if ($freezeActive || !$isPlaying) return
+    const aeId = $activeEventId
+    if (!aeId) return
+    if (freezeEventId !== aeId) {
+      freezeEventId = aeId
+      triggeredFreezeTimes = new Set()
+    }
+    const ev = $filteredEvents.find(e => e.id === aeId)
+    if (!ev) return
+    const points = freezePointsFor(aeId)
+    if (points.length === 0) return
+    const el = videoEl
+    const check = () => {
+      if (el.paused) return
+      const ct = el.currentTime
+      for (const p of points) {
+        if (ct >= p.time && ct < ev.end_time && !triggeredFreezeTimes.has(p.time)) {
+          triggeredFreezeTimes.add(p.time)
+          triggerFreeze(p.time, p.dur)
+          return
+        }
+      }
+    }
+    const timer = setInterval(check, 50)
+    return () => clearInterval(timer)
+  })
+
+  $effect(() => {
+    if (!$activeEventId) {
+      if (freezeTimer) { clearInterval(freezeTimer); freezeTimer = null }
+      freezeCountdown = 0
+      freezeActive.set(false)
+      freezeEventId = null
+      triggeredFreezeTimes = new Set()
+    }
   })
 
   $effect(() => {
@@ -408,6 +499,19 @@ import { get } from 'svelte/store'
           </div>
         </div>
       {/if}
+    {/if}
+    {#if $freezeActive}
+      <div class="absolute top-14 left-1/2 -translate-x-1/2 z-20 flex items-center gap-3 px-4 py-2 bg-primary-dark/90 text-content-inverse rounded-lg shadow-lg">
+        <span class="flex items-center gap-1.5 text-xs font-semibold">
+          <span class="w-2 h-2 rounded-full bg-yellow-400 animate-pulse"></span>
+          ⏸ ANÁLISIS
+        </span>
+        <span class="text-[11px] tabular-nums text-content-inverse/80">{freezeCountdown.toFixed(1)}s</span>
+        <button
+          onclick={resumeFromFreeze}
+          class="px-3 py-1 bg-yellow-500 hover:bg-yellow-400 text-black text-[11px] font-semibold rounded transition-colors"
+        >Continuar</button>
+      </div>
     {/if}
     <div class="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-surface-video/80 to-transparent p-3 transition-opacity duration-300"
       class:opacity-0={!showControls}

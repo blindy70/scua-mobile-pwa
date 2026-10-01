@@ -149,6 +149,17 @@ pub struct Project {
     pub competition: Option<String>,
     #[serde(default)]
     pub matchday: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct Folder {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
 }
 
 pub struct Database {
@@ -261,6 +272,12 @@ impl Database {
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                parent_id TEXT
+            );
         ")?;
         // Migrate legacy column names (subtag→detalle, hotkey→atajo) in existing DBs
         Self::rename_column(&conn, "tag_buttons", "hotkey", "atajo")?;
@@ -343,6 +360,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN result TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN competition TEXT", []);
         let _ = conn.execute("ALTER TABLE projects ADD COLUMN matchday TEXT", []);
+        let _ = conn.execute("ALTER TABLE projects ADD COLUMN folder_id TEXT", []);
         let _ = conn.execute("ALTER TABLE tag_events ADD COLUMN fav_order INTEGER", []);
 
         conn.execute("ALTER TABLE tag_buttons ADD COLUMN detalle_atajos TEXT NOT NULL DEFAULT '{}'", []).ok();
@@ -461,15 +479,15 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let source_type = project.source_type.clone().unwrap_or_else(|| "file".to_string());
         conn.execute(
-            "INSERT INTO projects (id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
-            params![project.id, project.name, project.video_path, project.created_at, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday],
+            "INSERT INTO projects (id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday, folder_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![project.id, project.name, project.video_path, project.created_at, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday, project.folder_id],
         )?;
         Ok(())
     }
 
     pub fn get_projects(&self) -> Result<Vec<Project>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday FROM projects ORDER BY created_at DESC")?;
+        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday, folder_id FROM projects ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |row| {
             Ok(Project {
                 id: row.get(0)?,
@@ -486,6 +504,7 @@ impl Database {
                 result: row.get(11)?,
                 competition: row.get(12)?,
                 matchday: row.get(13)?,
+                folder_id: row.get(14)?,
             })
         })?;
         let mut projects = Vec::new();
@@ -497,7 +516,7 @@ impl Database {
 
     pub fn get_project(&self, project_id: &str) -> Result<Option<Project>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday FROM projects WHERE id = ?1")?;
+        let mut stmt = conn.prepare("SELECT id, name, video_path, created_at, season, comments, botonera_id, source_type, home_team, away_team, match_date, result, competition, matchday, folder_id FROM projects WHERE id = ?1")?;
         let mut rows = stmt.query_map(params![project_id], |row| {
             Ok(Project {
                 id: row.get(0)?,
@@ -514,6 +533,7 @@ impl Database {
                 result: row.get(11)?,
                 competition: row.get(12)?,
                 matchday: row.get(13)?,
+                folder_id: row.get(14)?,
             })
         })?;
         match rows.next() {
@@ -751,8 +771,114 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let source_type = project.source_type.clone().unwrap_or_else(|| "file".to_string());
         conn.execute(
-            "UPDATE projects SET name = ?1, video_path = ?2, season = ?3, comments = ?4, botonera_id = ?5, source_type = ?6, home_team = ?7, away_team = ?8, match_date = ?9, result = ?10, competition = ?11, matchday = ?12 WHERE id = ?13",
-            params![project.name, project.video_path, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday, project.id],
+            "UPDATE projects SET name = ?1, video_path = ?2, season = ?3, comments = ?4, botonera_id = ?5, source_type = ?6, home_team = ?7, away_team = ?8, match_date = ?9, result = ?10, competition = ?11, matchday = ?12, folder_id = ?13 WHERE id = ?14",
+            params![project.name, project.video_path, project.season, project.comments, project.botonera_id, source_type, project.home_team, project.away_team, project.match_date, project.result, project.competition, project.matchday, project.folder_id, project.id],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_folder(&self, name: &str, parent_id: Option<&str>) -> Result<Folder, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(pid) = parent_id {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM folders WHERE id = ?1",
+                params![pid],
+                |row| row.get(0),
+            )?;
+            if count == 0 {
+                return Err(rusqlite::Error::InvalidParameterName("parent_id".to_string()));
+            }
+        }
+        let id = format!("fol-{}", uuid::Uuid::new_v4());
+        let now = Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        conn.execute(
+            "INSERT INTO folders (id, name, created_at, parent_id) VALUES (?1, ?2, ?3, ?4)",
+            params![id, name, now, parent_id],
+        )?;
+        Ok(Folder { id, name: name.to_string(), created_at: now, parent_id: parent_id.map(|s| s.to_string()) })
+    }
+
+    pub fn get_folders(&self) -> Result<Vec<Folder>, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id, name, created_at, parent_id FROM folders ORDER BY name ASC")?;
+        let rows = stmt.query_map([], |row| {
+            Ok(Folder {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                parent_id: row.get(3)?,
+            })
+        })?;
+        let mut folders = Vec::new();
+        for row in rows {
+            folders.push(row?);
+        }
+        Ok(folders)
+    }
+
+    pub fn rename_folder(&self, folder_id: &str, name: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE folders SET name = ?1 WHERE id = ?2",
+            params![name, folder_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_folder(&self, folder_id: &str) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let mut all: Vec<(String, Option<String>)> = {
+            let mut stmt = tx.prepare("SELECT id, parent_id FROM folders")?;
+            let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r?);
+            }
+            list
+        };
+        all.retain(|(id, _)| id != folder_id);
+
+        let mut to_delete = vec![folder_id.to_string()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (id, parent) in &all {
+                if to_delete.iter().any(|d| parent.as_deref() == Some(d.as_str())) {
+                    if !to_delete.contains(id) {
+                        to_delete.push(id.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        let placeholders = to_delete.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql_delete = format!("DELETE FROM folders WHERE id IN ({})", placeholders);
+        let sql_release = format!("UPDATE projects SET folder_id = NULL WHERE folder_id IN ({})", placeholders);
+        let params: Vec<&str> = to_delete.iter().map(|s| s.as_str()).collect();
+        tx.execute(&sql_release, rusqlite::params_from_iter(params.iter().copied()))?;
+        tx.execute(&sql_delete, rusqlite::params_from_iter(params.iter().copied()))?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_project_folder(&self, project_id: &str, folder_id: Option<&str>) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        if let Some(fid) = folder_id {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM folders WHERE id = ?1",
+                params![fid],
+                |row| row.get(0),
+            )?;
+            if count == 0 {
+                return Err(rusqlite::Error::InvalidParameterName("folder_id".to_string()));
+            }
+        }
+        conn.execute(
+            "UPDATE projects SET folder_id = ?1 WHERE id = ?2",
+            params![folder_id, project_id],
         )?;
         Ok(())
     }

@@ -323,7 +323,7 @@
     else if (editingIndex !== null && editingIndex > i) editingIndex--
   }
 
-  const UNASSIGN_KEYS = ['Backspace', 'Delete', 'Escape']
+  const UNASSIGN_KEYS = ['Backspace', 'Delete', 'Escape', ' ']
 
   function handleAtajoCapture(e: KeyboardEvent) {
     e.preventDefault()

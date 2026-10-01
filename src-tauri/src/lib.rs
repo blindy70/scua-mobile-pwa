@@ -5,8 +5,8 @@ mod ffmpeg;
 mod videoserver;
 mod license;
 
-use database::{Database, Project, TagButton, TagEvent, Botonera, DetalleDef, LicenseRecord};
-use ffmpeg::{ClipExport, OverlaySegment, cut_clips_batch, overlay_image_on_video, finalize_live_segments};
+use database::{Database, Project, TagButton, TagEvent, Botonera, DetalleDef, LicenseRecord, Folder};
+use ffmpeg::{ClipExport, OverlaySegment, FreezeSegment, cut_clips_batch, overlay_image_on_video, finalize_live_segments};
 use tauri::Manager;
 use std::sync::Mutex;
 use std::path::PathBuf;
@@ -35,6 +35,36 @@ fn delete_project(state: tauri::State<AppState>, project_id: String) -> Result<(
 #[tauri::command]
 fn update_project(state: tauri::State<AppState>, project: Project) -> Result<(), String> {
     state.db.update_project(&project).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_folder(state: tauri::State<AppState>, name: String, parent_id: Option<String>) -> Result<Folder, String> {
+    state.db.create_folder(&name, parent_id.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_folders(state: tauri::State<AppState>) -> Result<Vec<Folder>, String> {
+    state.db.get_folders().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn rename_folder(state: tauri::State<AppState>, folder_id: String, name: String) -> Result<(), String> {
+    state.db.rename_folder(&folder_id, &name).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_folder(state: tauri::State<AppState>, folder_id: String) -> Result<(), String> {
+    state.db.delete_folder(&folder_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn set_project_folder(state: tauri::State<AppState>, project_id: String, folder_id: Option<String>) -> Result<(), String> {
+    state.db.set_project_folder(&project_id, folder_id.as_deref()).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn path_exists(path: String) -> Result<bool, String> {
+    Ok(std::path::Path::new(&path).exists())
 }
 
 #[tauri::command]
@@ -242,6 +272,11 @@ fn export_video_overlay(state: tauri::State<AppState>, video_path: String, overl
 #[tauri::command]
 fn export_video_overlay_segments(state: tauri::State<AppState>, video_path: String, overlays: Vec<OverlaySegment>, output_path: String, video_start_time: f64, video_end_time: f64, output_width: i32, output_height: i32) -> Result<String, String> {
     ffmpeg::overlay_images_with_timeline(&video_path, &overlays, &output_path, &state.resource_dir, video_start_time, video_end_time, output_width, output_height)
+}
+
+#[tauri::command]
+fn export_video_freeze(state: tauri::State<AppState>, video_path: String, overlays: Vec<FreezeSegment>, start_time: f64, end_time: f64, output_path: String, output_width: i32, output_height: i32) -> Result<String, String> {
+    ffmpeg::export_video_freeze(&video_path, &overlays, start_time, end_time, &output_path, &state.resource_dir, output_width, output_height)
 }
 
 fn url_encode(s: &str) -> String {
@@ -502,6 +537,12 @@ pub fn run() {
             get_projects,
             delete_project,
             update_project,
+            create_folder,
+            get_folders,
+            rename_folder,
+            delete_folder,
+            set_project_folder,
+            path_exists,
             add_event,
             get_events,
             delete_event,
@@ -530,6 +571,7 @@ pub fn run() {
             discard_live_recording,
             export_video_overlay,
             export_video_overlay_segments,
+            export_video_freeze,
             check_license,
             activate_license,
             deactivate_license,

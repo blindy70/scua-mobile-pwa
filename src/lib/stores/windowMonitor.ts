@@ -99,7 +99,7 @@ function openWindow(cfg: WindowConfig) {
   }
 }
 
-function getSelectedProfileRect(label: string): WindowRect | null {
+export function getSelectedProfileRect(label: string): WindowRect | null {
   try {
     const id = localStorage.getItem('scua:selected-layout')
     if (!id) return null

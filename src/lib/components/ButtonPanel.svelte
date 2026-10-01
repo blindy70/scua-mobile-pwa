@@ -374,6 +374,11 @@
       return
     }
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+    // La barra espaciadora queda reservada para pausar/reanudar el vídeo (la gestiona VideoPlayer)
+    if (e.code === 'Space') {
+      e.preventDefault()
+      return
+    }
     const btn = buttons.find(b => b.atajo === e.key)
     if (btn) {
       e.preventDefault()

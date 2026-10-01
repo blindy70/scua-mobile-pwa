@@ -164,6 +164,153 @@ pub struct OverlaySegment {
     pub end_time: f64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FreezeSegment {
+    pub overlay_path: String,
+    pub start_time: f64,
+    pub freeze_duration: f64,
+}
+
+/// Exporta el video congelando la imagen en cada frame con dibujos dentro del
+/// rango del evento [export_start_time, export_end_time] (timestamps absolutos
+/// del video fuente). Cada congelado muestra el overlay PNG durante
+/// `freeze_duration` segundos (el audio se silencia mientras dura el congelado)
+/// y luego reanuda la reproducción normal hasta el siguiente frame dibujado o
+/// hasta el final del evento.
+pub fn export_video_freeze(
+    video_path: &str,
+    overlays: &[FreezeSegment],
+    export_start_time: f64,
+    export_end_time: f64,
+    output_path: &str,
+    resource_dir: &Path,
+    output_width: i32,
+    output_height: i32,
+) -> Result<String, String> {
+    if export_end_time <= export_start_time {
+        return Err("Rango de evento no válido para exportar".into());
+    }
+    let ffmpeg = find_ffmpeg(resource_dir)?;
+    let output_dir = Path::new(output_path).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(&output_dir).map_err(|e| format!("Failed to create output dir: {}", e))?;
+
+    // Conserva solo los congelados dentro del rango del evento y los ordena.
+    let mut freeze: Vec<FreezeSegment> = overlays
+        .iter()
+        .filter(|s| s.start_time >= export_start_time && s.start_time < export_end_time)
+        .map(|s| FreezeSegment {
+            overlay_path: s.overlay_path.clone(),
+            start_time: s.start_time,
+            freeze_duration: s.freeze_duration.max(0.5),
+        })
+        .collect();
+    if freeze.is_empty() {
+        return Err("No hay congelados dentro del evento para exportar".into());
+    }
+    freeze.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+
+    // Construye la lista de comandos.
+    let mut cmd = Command::new(&ffmpeg);
+    cmd.arg("-y").arg("-i").arg(video_path);
+
+    let mut filter = String::new();
+    let mut seg_idx = 0usize;
+    // Input 0 es el video; cada overlay PNG ocupa el siguiente input.
+    let mut ov_input = 1usize;
+
+    // El video fuente se recorre desde el inicio del evento. Cada congelado
+    // "inserta" su duración extra en la línea de tiempo de salida.
+    let mut src_cursor = export_start_time;
+
+    // Emite un segmento de reproducción normal [src_cursor, end] si tiene
+    // duración positiva.
+    macro_rules! play_segment {
+        ($end:expr) => {
+            let end = $end;
+            if end > src_cursor {
+                let play_s = src_cursor;
+                let play_e = end;
+                filter.push_str(&format!(
+                    "[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,scale={}:{}:flags=bilinear,setsar=1[v{}];\
+                     [0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a{}];",
+                    play_s, play_e, output_width, output_height, seg_idx,
+                    play_s, play_e, seg_idx,
+                ));
+                seg_idx += 1;
+            }
+        };
+    }
+
+    // Emite un segmento de congelado del overlay PNG + silencio de audio.
+    macro_rules! freeze_segment {
+        ($seg:expr) => {{
+            let s = $seg;
+            cmd.arg("-loop").arg("1").arg("-framerate").arg("30")
+               .arg("-t").arg(format!("{:.3}", s.freeze_duration))
+               .arg("-i").arg(&s.overlay_path);
+            filter.push_str(&format!(
+                "[{}:v:0]scale={}:{}:flags=bilinear,setsar=1,format=yuv420p[v{}];\
+                 anullsrc=r=48000:cl=stereo[ns{}];[ns{}]atrim=0:{:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a{}];",
+                ov_input, output_width, output_height, seg_idx,
+                seg_idx, seg_idx, s.freeze_duration, seg_idx,
+            ));
+            seg_idx += 1;
+            ov_input += 1;
+        }};
+    }
+
+    // Segmento de reproducción desde el inicio del evento hasta el primer
+    // frame dibujado.
+    play_segment!(freeze[0].start_time);
+
+    for (i, seg) in freeze.iter().enumerate() {
+        freeze_segment!(seg);
+        src_cursor = seg.start_time;
+
+        // Reproducción normal hasta el siguiente frame dibujado, o hasta el
+        // final del evento si es el último congelado.
+        if i == freeze.len() - 1 {
+            play_segment!(export_end_time);
+        } else {
+            play_segment!(freeze[i + 1].start_time);
+        }
+    }
+
+    // Concatena todos los segmentos.
+    let n = seg_idx;
+    let mut concat_inputs = String::new();
+    for i in 0..n {
+        concat_inputs.push_str(&format!("[v{}][a{}]", i, i));
+    }
+    filter.push_str(&format!("{}concat=n={}:v=1:a=1[vout][aout]", concat_inputs, n));
+
+    let output = cmd
+        .args([
+            "-filter_complex", &filter,
+            "-map", "[vout]",
+            "-map", "[aout]",
+            "-r", "30",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-ar", "48000",
+            "-fps_mode", "cfr",
+            "-shortest",
+            "-y",
+            output_path,
+        ])
+        .output()
+        .map_err(|e| format!("FFmpeg execution failed: {}", e))?;
+
+    if output.status.success() {
+        Ok(format!("Video exported: {}", output_path))
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).to_string())
+    }
+}
+
 pub fn overlay_images_with_timeline(
     video_path: &str,
     overlays: &[OverlaySegment],

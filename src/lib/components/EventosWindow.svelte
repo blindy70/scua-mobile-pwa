@@ -3,6 +3,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import EventListPanel from './EventListPanel.svelte'
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
+  import { isPlaying } from '../stores/videoStore'
   import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener } from '../stores/windowMonitor'
   import type { DetalleDef } from '../types'
 
@@ -16,6 +17,14 @@
     cleanups.push(startWindowMonitor('eventos'))
     cleanups.push(listenForAppQuit())
     cleanups.push(setupSyncInitListener())
+    const onKey = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      e.preventDefault()
+      isPlaying.update(v => !v)
+    }
+    window.addEventListener('keydown', onKey)
+    cleanups.push(() => window.removeEventListener('keydown', onKey))
   })
 
   onDestroy(() => {

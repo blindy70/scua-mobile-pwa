@@ -5,6 +5,7 @@
   import type { TagButton, DetalleDef } from '../types'
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
+  import { isPlaying } from '../stores/videoStore'
   import ZonedButton from './ZonedButton.svelte'
 
   const CELL = 80
@@ -64,6 +65,11 @@
     }
     if (e.key === 'F5') {
       e.preventDefault()
+    }
+    if (e.code === 'Space') {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+      e.preventDefault()
+      isPlaying.update(v => !v)
     }
   }
   window.addEventListener('keydown', preventShortcuts)

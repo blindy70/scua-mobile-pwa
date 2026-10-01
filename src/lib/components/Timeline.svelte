@@ -6,13 +6,20 @@
   import { isLive } from '../stores/liveStore'
   import { confirm } from '@tauri-apps/plugin-dialog'
   import { saveEvent, removeEventPersist } from '../stores/persistence'
+  import { timelineZoom } from '../stores/timelineStore'
   import type { TagEvent } from '../types'
+  import { get } from 'svelte/store'
 
   let { codeFilters }: {
     codeFilters?: { id: string; code: string; label: string; color: string; mode: string; detalles?: string }[]
   } = $props()
 
-  let zoom = $state(1)
+  let zoom = $state(get(timelineZoom))
+
+  $effect(() => {
+    const v = $timelineZoom
+    if (v !== zoom) zoom = v
+  })
   let dragEventId = $state<string | null>(null)
   let dragEdge = $state<'start' | 'end' | null>(null)
   let containerEl = $state<HTMLDivElement | null>(null)
@@ -69,10 +76,10 @@
       seekToClientX(e.clientX)
       return
     }
-    if (!dragEventId || !dragEdge || !containerEl) return
+    if (!dragEventId || !dragEdge || !rulerEl) return
 
-    const rect = containerEl.getBoundingClientRect()
-    const x = e.clientX - rect.left - 90
+    const rect = rulerEl.getBoundingClientRect()
+    const x = e.clientX - rect.left
     const newTime = Math.max(0, Math.min($videoDuration, x / pxPerSecond()))
 
     const ev = $filteredEvents.find(ev => ev.id === dragEventId)
@@ -270,7 +277,12 @@
         min="1"
         max="20"
         step="1"
-        bind:value={zoom}
+        value={zoom}
+        oninput={(e) => {
+          const v = Number((e.currentTarget as HTMLInputElement).value)
+          zoom = v
+          timelineZoom.set(v)
+        }}
         class="w-16 h-1 accent-primary"
         title="Zoom"
       />
