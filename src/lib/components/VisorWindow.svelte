@@ -7,7 +7,7 @@
   import { currentProject } from '../stores/projectStore'
   import { activeEventId, drawingOpen, projectStrokes } from '../stores/uiStore'
   import { saveDrawing } from '../stores/persistence'
-  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener } from '../stores/windowMonitor'
+  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener, setupAnalysisWindowGroup, minimizeAnalysisGroup } from '../stores/windowMonitor'
   import type { DrawingStroke } from '../types'
 
   const win = getCurrentWebviewWindow()
@@ -22,6 +22,7 @@
     cleanups.push(startWindowMonitor('visor'))
     cleanups.push(listenForAppQuit())
     cleanups.push(setupSyncInitListener())
+    cleanups.push(setupAnalysisWindowGroup('visor'))
   })
 
   onDestroy(() => {
@@ -78,7 +79,7 @@
     drawingOpen.set(false)
   }
 
-  function minimize() { win.minimize() }
+  function minimize() { minimizeAnalysisGroup('visor') }
   async function toggleMaximize() {
     await win.toggleMaximize()
     maximized = await win.isMaximized()

@@ -7,6 +7,7 @@
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
   import { isPlaying } from '../stores/videoStore'
   import ZonedButton from './ZonedButton.svelte'
+  import { computeZoneGrid, parseZoneNames } from '../utils/detalleZones'
 
   const CELL = 80
   const LS_OPACITY = 'scua:botonera-opacity'
@@ -78,6 +79,8 @@
   onMount(async () => {
     loadOpacity()
     window.addEventListener('storage', onStorageOpacity)
+    const keyHandler = (e: KeyboardEvent) => handleKeydown(e)
+    window.addEventListener('keydown', keyHandler)
 
     const u1 = await listen<{
       buttons: TagButton[]
@@ -109,6 +112,7 @@
       closeWindow()
     })
     unlisteners.push(uCloseFloating)
+    unlisteners.push(() => window.removeEventListener('keydown', keyHandler))
   })
 
   onDestroy(() => {
@@ -154,6 +158,40 @@
 
   async function handleTag(btn: TagButton, detalleValues?: Record<string, string>) {
     await emit('botonera:click', { button: btn, detalle_values: detalleValues })
+  }
+
+  function handleKeydown(e: KeyboardEvent) {
+    // Prevent browser shortcuts that could reload/reset the page
+    if ((e.ctrlKey || e.metaKey) && ['s', 'r'].includes(e.key.toLowerCase())) {
+      e.preventDefault()
+    }
+    if (e.key === 'F5') {
+      e.preventDefault()
+    }
+    if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return
+    // La barra espaciadora queda reservada para pausar/reanudar el vídeo
+    if (e.code === 'Space') {
+      e.preventDefault()
+      isPlaying.update(v => !v)
+      return
+    }
+    const btn = buttons.find(b => b.atajo === e.key)
+    if (btn) {
+      e.preventDefault()
+      handleTag(btn)
+      return
+    }
+    for (const b of buttons) {
+      const grid = computeZoneGrid(b, detalleDefs)
+      if (!grid) continue
+      const atajos = parseZoneNames(b.detalle_atajos)
+      const cell = grid.cells.find(c => atajos[c.key] === e.key)
+      if (cell) {
+        e.preventDefault()
+        handleTag(b, cell.values)
+        return
+      }
+    }
   }
 </script>
 

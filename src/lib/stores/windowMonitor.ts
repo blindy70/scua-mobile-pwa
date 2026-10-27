@@ -3,7 +3,7 @@ import { LogicalSize, LogicalPosition } from '@tauri-apps/api/dpi'
 import type { WindowRect, LayoutProfile } from './layoutProfiles'
 import { confirm } from '@tauri-apps/plugin-dialog'
 import { get } from 'svelte/store'
-import { publish, onEvent, EVT_WINDOW_READY, EVT_SYNC_INIT, EVT_APP_QUIT } from './syncBus'
+import { publish, onEvent, EVT_WINDOW_READY, EVT_SYNC_INIT, EVT_APP_QUIT, EVT_GROUP_RAISE, EVT_GROUP_MINIMIZE, EVT_GROUP_RESTORE } from './syncBus'
 import { flushQueue, getPendingCount } from './persistence'
 import { currentTime, isPlaying, videoDuration, videoPath } from './videoStore'
 import { events, selectedEventIds, selectedFilters, detalleFilterVals, showFavoritesOnly } from './eventStore'
@@ -363,4 +363,180 @@ export function setupSyncInitListener(): () => void {
       void win.show()
     }
   })
+}
+
+const ANALYSIS_GROUP_LABELS = ['panel-control', 'visor', 'eventos', 'botonera']
+const GROUP_SUPPRESS_MS = 1200
+const GROUP_POLL_MS = 250
+const GROUP_FOCUS_DEFER_MS = 400
+const GROUP_RAISE_PUBLISH_DELAY_MS = 80
+const GROUP_MAX_RESCHEDULES = 3
+
+let groupSuppressUntil = 0
+let groupMinimized = false
+let groupRaising = false
+let groupIgnoreSelfFocusUntil = 0
+
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+
+function suppressGroupReactions() {
+  groupSuppressUntil = Math.max(groupSuppressUntil, Date.now() + GROUP_SUPPRESS_MS)
+}
+
+async function raiseAnalysisGroup(localLabel: string, force = false) {
+  if (groupRaising) return
+  if (!force && Date.now() < groupSuppressUntil) return
+  groupRaising = true
+  suppressGroupReactions()
+  try {
+    void publish(EVT_GROUP_RAISE, { origin: localLabel })
+    await sleep(GROUP_RAISE_PUBLISH_DELAY_MS)
+    const self = await WebviewWindow.getByLabel(localLabel).catch(() => null)
+    for (const label of ANALYSIS_GROUP_LABELS) {
+      if (label === localLabel) continue
+      try {
+        const w = await WebviewWindow.getByLabel(label)
+        if (!w) continue
+        await w.unminimize().catch(() => {})
+        await w.show().catch(() => {})
+        await w.setAlwaysOnTop(true).catch(() => {})
+        await w.setAlwaysOnTop(false).catch(() => {})
+      } catch {}
+    }
+    if (self) {
+      await self.setAlwaysOnTop(true).catch(() => {})
+      await self.setAlwaysOnTop(false).catch(() => {})
+      try {
+        if (!(await self.isFocused())) {
+          groupIgnoreSelfFocusUntil = Date.now() + 400
+          await self.setFocus().catch(() => {})
+        }
+      } catch {}
+    }
+  } catch {} finally {
+    setTimeout(() => { groupRaising = false }, 300)
+  }
+}
+
+function broadcastGroupMinimize(localLabel: string) {
+  if (groupMinimized) return
+  groupMinimized = true
+  suppressGroupReactions()
+  void publish(EVT_GROUP_MINIMIZE, { origin: localLabel })
+}
+
+export function minimizeAnalysisGroup(localLabel: string) {
+  broadcastGroupMinimize(localLabel)
+  void WebviewWindow.getByLabel(localLabel)
+    .then(w => { if (w) void w.minimize().catch(() => {}) })
+    .catch(() => {})
+}
+
+export function setupAnalysisWindowGroup(localLabel: string): () => void {
+  const win = getCurrentWebviewWindow()
+  let disposed = false
+  let focusTimer: ReturnType<typeof setTimeout> | null = null
+  let selfMinimized = false
+  const cleanups: (() => void)[] = []
+
+  const cancelPendingRaise = () => {
+    if (focusTimer) {
+      clearTimeout(focusTimer)
+      focusTimer = null
+    }
+  }
+
+  void win.isMinimized().then(v => { selfMinimized = !!v }).catch(() => {})
+
+  const runRaise = (reschedules = 0) => {
+    focusTimer = null
+    if (disposed) return
+    if (Date.now() < groupIgnoreSelfFocusUntil) return
+    if (groupMinimized) return
+    if (Date.now() < groupSuppressUntil) {
+      if (reschedules >= GROUP_MAX_RESCHEDULES) return
+      const wait = groupSuppressUntil - Date.now() + 150
+      focusTimer = setTimeout(() => runRaise(reschedules + 1), wait)
+      return
+    }
+    void (async () => {
+      try {
+        if (await win.isMinimized()) return
+        if (!(await win.isFocused())) return
+      } catch { return }
+      if (disposed) return
+      void raiseAnalysisGroup(localLabel)
+    })()
+  }
+
+  const scheduleRaise = () => {
+    cancelPendingRaise()
+    focusTimer = setTimeout(runRaise, GROUP_FOCUS_DEFER_MS)
+  }
+
+  const checkMinimizedSoon = () => {
+    setTimeout(() => {
+      if (disposed) return
+      void win.isMinimized().then(m => {
+        if (disposed || !m || selfMinimized) return
+        selfMinimized = true
+        broadcastGroupMinimize(localLabel)
+      }).catch(() => {})
+    }, 60)
+  }
+
+  void win.onFocusChanged(({ payload: focused }) => {
+    if (disposed) return
+    if (focused) {
+      if (Date.now() < groupIgnoreSelfFocusUntil) return
+      scheduleRaise()
+    } else {
+      checkMinimizedSoon()
+    }
+  }).then(fn => { if (fn) cleanups.push(fn) }).catch(() => {})
+
+  cleanups.push(onEvent<{ origin: string }>(EVT_GROUP_RAISE, () => {
+    suppressGroupReactions()
+    cancelPendingRaise()
+  }))
+
+  cleanups.push(onEvent<{ origin: string }>(EVT_GROUP_MINIMIZE, () => {
+    groupMinimized = true
+    suppressGroupReactions()
+    cancelPendingRaise()
+    if (disposed) return
+    void win.minimize().catch(() => {})
+  }))
+
+  cleanups.push(onEvent<{ origin: string }>(EVT_GROUP_RESTORE, () => {
+    groupMinimized = false
+    suppressGroupReactions()
+    cancelPendingRaise()
+    if (disposed) return
+    void win.unminimize().catch(() => {})
+    void win.show().catch(() => {})
+  }))
+
+  const poll = setInterval(() => {
+    if (disposed) return
+    void win.isMinimized().then(m => {
+      if (disposed || m === selfMinimized) return
+      selfMinimized = m
+      if (m) {
+        broadcastGroupMinimize(localLabel)
+      } else if (groupMinimized) {
+        groupMinimized = false
+        suppressGroupReactions()
+        void publish(EVT_GROUP_RESTORE, { origin: localLabel })
+        void raiseAnalysisGroup(localLabel, true)
+      }
+    }).catch(() => {})
+  }, GROUP_POLL_MS)
+
+  return () => {
+    disposed = true
+    cancelPendingRaise()
+    clearInterval(poll)
+    for (const fn of cleanups) fn()
+  }
 }

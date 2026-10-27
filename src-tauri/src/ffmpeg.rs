@@ -52,6 +52,41 @@ fn find_ffmpeg(resource_dir: &Path) -> Result<PathBuf, String> {
     Err("FFmpeg not found. Please ensure FFmpeg is installed or bundled.".into())
 }
 
+/// Comprueba si el video de entrada tiene alguna pista de audio. Es necesario
+/// porque algunos contenedores (p. ej. AV1/DASH producidos por Google) no
+/// incluyen audio; en ese caso referenciar `[0:a]` en el filtergraph hace
+/// fallar a ffmpeg con "Stream specifier ':a' ... matches no streams".
+///
+/// Si no se puede determinar (ffprobe ausente o error), se asume que SÍ hay
+/// audio para conservar el comportamiento previo y no silenciar videos.
+fn video_has_audio(video_path: &str, resource_dir: &Path) -> bool {
+    let ffprobe = ffmpeg_path("ffprobe.exe", resource_dir);
+    let ffprobe = if ffprobe.exists() {
+        ffprobe
+    } else {
+        let alt = ffmpeg_path("ffprobe", resource_dir);
+        if alt.exists() {
+            alt
+        } else {
+            return true;
+        }
+    };
+
+    match Command::new(ffprobe)
+        .args([
+            "-v", "quiet",
+            "-select_streams", "a",
+            "-show_entries", "stream=index",
+            "-of", "csv=p=0",
+            video_path,
+        ])
+        .output()
+    {
+        Ok(out) => out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty(),
+        Err(_) => true,
+    }
+}
+
 pub fn cut_clip(clip: &ClipExport, resource_dir: &Path) -> Result<String, String> {
     let ffmpeg = find_ffmpeg(resource_dir)?;
     let output_dir = Path::new(&clip.output_path).parent().unwrap();
@@ -222,6 +257,9 @@ pub fn export_video_freeze(
     // "inserta" su duración extra en la línea de tiempo de salida.
     let mut src_cursor = export_start_time;
 
+    // El audio se elimina por completo: la exportación con dibujos es solo
+    // vídeo (los congelados rompen la continuidad del audio original).
+    //
     // Emite un segmento de reproducción normal [src_cursor, end] si tiene
     // duración positiva.
     macro_rules! play_segment {
@@ -231,17 +269,15 @@ pub fn export_video_freeze(
                 let play_s = src_cursor;
                 let play_e = end;
                 filter.push_str(&format!(
-                    "[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,scale={}:{}:flags=bilinear,setsar=1[v{}];\
-                     [0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a{}];",
+                    "[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,scale={}:{}:flags=bilinear,setsar=1[v{}];",
                     play_s, play_e, output_width, output_height, seg_idx,
-                    play_s, play_e, seg_idx,
                 ));
                 seg_idx += 1;
             }
         };
     }
 
-    // Emite un segmento de congelado del overlay PNG + silencio de audio.
+    // Emite un segmento de congelado del overlay PNG.
     macro_rules! freeze_segment {
         ($seg:expr) => {{
             let s = $seg;
@@ -249,10 +285,8 @@ pub fn export_video_freeze(
                .arg("-t").arg(format!("{:.3}", s.freeze_duration))
                .arg("-i").arg(&s.overlay_path);
             filter.push_str(&format!(
-                "[{}:v:0]scale={}:{}:flags=bilinear,setsar=1,format=yuv420p[v{}];\
-                 anullsrc=r=48000:cl=stereo[ns{}];[ns{}]atrim=0:{:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a{}];",
+                "[{}:v:0]scale={}:{}:flags=bilinear,setsar=1,format=yuv420p[v{}];",
                 ov_input, output_width, output_height, seg_idx,
-                seg_idx, seg_idx, s.freeze_duration, seg_idx,
             ));
             seg_idx += 1;
             ov_input += 1;
@@ -280,24 +314,20 @@ pub fn export_video_freeze(
     let n = seg_idx;
     let mut concat_inputs = String::new();
     for i in 0..n {
-        concat_inputs.push_str(&format!("[v{}][a{}]", i, i));
+        concat_inputs.push_str(&format!("[v{}]", i));
     }
-    filter.push_str(&format!("{}concat=n={}:v=1:a=1[vout][aout]", concat_inputs, n));
+    filter.push_str(&format!("{}concat=n={}:v=1:a=0[vout]", concat_inputs, n));
 
     let output = cmd
         .args([
             "-filter_complex", &filter,
             "-map", "[vout]",
-            "-map", "[aout]",
+            "-an",
             "-r", "30",
             "-c:v", "libx264",
             "-preset", "veryfast",
             "-crf", "23",
-            "-c:a", "aac",
-            "-b:a", "128k",
-            "-ar", "48000",
             "-fps_mode", "cfr",
-            "-shortest",
             "-y",
             output_path,
         ])
@@ -332,12 +362,22 @@ pub fn overlay_images_with_timeline(
     }
 
     // Build filter: trim video+audio to event range, force square pixels, then overlay
+    let has_audio = video_has_audio(video_path, resource_dir);
     let mut filter = format!(
-        "[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,scale={}:{}:flags=bilinear,setsar=1[v0];\
-         [0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[a0];",
+        "[0:v]trim=start={:.3}:end={:.3},setpts=PTS-STARTPTS,scale={}:{}:flags=bilinear,setsar=1[v0];",
         video_start_time, video_end_time, output_width, output_height,
-        video_start_time, video_end_time,
     );
+    if has_audio {
+        filter.push_str(&format!(
+            "[0:a]atrim=start={:.3}:end={:.3},asetpts=PTS-STARTPTS[a0];",
+            video_start_time, video_end_time,
+        ));
+    } else {
+        filter.push_str(&format!(
+            "anullsrc=r=48000:cl=stereo,atrim=start=0:end={:.3},asetpts=PTS-STARTPTS,aformat=sample_rates=48000:channel_layouts=stereo[a0];",
+            (video_end_time - video_start_time).max(0.0),
+        ));
+    }
 
     let n = overlays.len();
     if n == 0 {

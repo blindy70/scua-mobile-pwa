@@ -4,7 +4,7 @@
   import EventListPanel from './EventListPanel.svelte'
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
   import { isPlaying } from '../stores/videoStore'
-  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener } from '../stores/windowMonitor'
+  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener, setupAnalysisWindowGroup } from '../stores/windowMonitor'
   import type { DetalleDef } from '../types'
 
   let detalleDefs = $state<DetalleDef[]>([])
@@ -17,6 +17,7 @@
     cleanups.push(startWindowMonitor('eventos'))
     cleanups.push(listenForAppQuit())
     cleanups.push(setupSyncInitListener())
+    cleanups.push(setupAnalysisWindowGroup('eventos'))
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return

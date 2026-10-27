@@ -1,6 +1,6 @@
 [package]
 name = "scua"
-version = "0.2.12"
+version = "0.2.15"
 description = "SCUA - Sports Competition Unit Analyzer"
 authors = ["you"]
 license = ""

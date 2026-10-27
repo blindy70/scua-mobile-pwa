@@ -11,7 +11,7 @@
   import { selectedEventIds } from '../stores/eventStore'
   import { get } from 'svelte/store'
   import { emit, listen } from '@tauri-apps/api/event'
-  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect, ANALYSIS_WINDOWS } from '../stores/windowMonitor'
+  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect, ANALYSIS_WINDOWS, setupAnalysisWindowGroup } from '../stores/windowMonitor'
   import { layoutProfiles, saveProfile, updateProfileRects, deleteProfile, setLastUsedId, getProfile, type LayoutProfile, PROFILE_LABELS } from '../stores/layoutProfiles'
   import { timelineZoom, zoomForProject, saveZoomForProject } from '../stores/timelineStore'
   import { saveEvent, saveProject as persistSaveProject, deleteProjectPersist, flushQueue } from '../stores/persistence'
@@ -689,6 +689,7 @@
     setupPanelQuitHandler()
     cleanups.push(setupSyncInitResponder())
     cleanups.push(setupBackgroundFlush())
+    cleanups.push(setupAnalysisWindowGroup('panel-control'))
     try {
       const pendingId = localStorage.getItem('scua:open-project')
       if (pendingId) {

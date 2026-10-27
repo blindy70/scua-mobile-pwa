@@ -89,6 +89,7 @@
 
   type NamingScheme =
     | 'evento_detalle_tiempo_proyecto'
+    | 'evento_detalle_proyecto_tiempo'
     | 'evento_tiempo'
     | 'evento_detalle_tiempo'
     | 'detalle_evento_tiempo'
@@ -100,6 +101,7 @@
 
   const NAMING_SCHEMES: { value: NamingScheme; label: string; example: string }[] = [
     { value: 'evento_detalle_tiempo_proyecto', label: 'Evento + Detalle + Tiempo + Proyecto', example: 'gol_centro_02-15_RealMadrid-Barcelona.mp4' },
+    { value: 'evento_detalle_proyecto_tiempo', label: 'Evento + Detalle + Proyecto + Tiempo', example: 'gol_centro_RealMadrid-Barcelona_02-15.mp4' },
     { value: 'evento_tiempo', label: 'Evento + Tiempo', example: 'gol_02-15.mp4' },
     { value: 'evento_detalle_tiempo', label: 'Evento + Detalle + Tiempo', example: 'gol_centro_02-15.mp4' },
     { value: 'detalle_evento_tiempo', label: 'Detalle + Evento + Tiempo', example: 'centro_gol_02-15.mp4' },
@@ -153,6 +155,7 @@
 
     let segments: string[] = []
     switch (namingScheme) {
+      case 'evento_detalle_proyecto_tiempo': segments = [code, det, proj, stamp]; break
       case 'evento_tiempo': segments = [code, stamp]; break
       case 'evento_detalle_tiempo': segments = [code, det, stamp]; break
       case 'detalle_evento_tiempo': segments = [det, code, stamp]; break

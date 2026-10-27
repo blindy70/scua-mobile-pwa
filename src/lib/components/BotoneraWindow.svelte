@@ -3,7 +3,7 @@
   import { invoke } from '@tauri-apps/api/core'
   import FloatingBotonera from './FloatingBotonera.svelte'
   import VisualButtonEditor from './VisualButtonEditor.svelte'
-  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener } from '../stores/windowMonitor'
+  import { startWindowMonitor, listenForAppQuit, emitReady, setupSyncInitListener, setupAnalysisWindowGroup } from '../stores/windowMonitor'
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
   import type { Botonera, DetalleDef, TagButton } from '../types'
 
@@ -102,6 +102,7 @@
     cleanups.push(startWindowMonitor('botonera'))
     cleanups.push(listenForAppQuit())
     cleanups.push(setupSyncInitListener())
+    cleanups.push(setupAnalysisWindowGroup('botonera'))
   })
 
   onDestroy(() => {
