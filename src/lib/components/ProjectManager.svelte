@@ -3,9 +3,21 @@
   import { invoke } from '@tauri-apps/api/core'
   import { open, confirm, save } from '@tauri-apps/plugin-dialog'
   import { readTextFile } from '@tauri-apps/plugin-fs'
-  import type { Project, TagEvent, TagButton, Botonera, Folder } from '../types'
+  import type { Project, TagEvent, TagButton, Botonera, Folder, DetalleDef } from '../types'
   import { hasFullAccess } from '../stores/licenseStore'
   import { get } from 'svelte/store'
+
+  // Formato del fichero de respaldo masivo. Solo lectura de la BD: nunca se
+  // crean/actualizan/borran proyectos, eventos ni carpetas al exportar.
+  interface ProjectsBackup {
+    format: 'scua-projects-backup'
+    version: number
+    exported_at: string
+    scope: { type: 'all' } | { type: 'folder'; folder_id: string; folder_path: string }
+    folders: Folder[]
+    botoneras: { botonera: Botonera; buttons: TagButton[]; detalle_defs: DetalleDef[] }[]
+    projects: { project: Project; events: TagEvent[]; drawing_json: string | null }[]
+  }
 
   let { onBack, onAnalyze }: { onBack: () => void; onAnalyze?: (proj: Project) => void } = $props()
 
@@ -24,6 +36,9 @@
   let editSource = $state<'file' | 'live'>('file')
   let editFolderId = $state('')
   let loading = $state(true)
+  let exporting = $state(false)
+  let exportMessage = $state('')
+  let exportError = $state(false)
 
   let searchText = $state('')
   let filterSeason = $state('')
@@ -86,6 +101,28 @@
     }
     return false
   }
+
+  // Carpeta indicada + todas sus descendientes (subárbol completo).
+  function foldersInSubtree(folderId: string): Folder[] {
+    return folders.filter(f => {
+      let cur: string | null | undefined = f.id
+      const seen = new Set<string>()
+      while (cur && !seen.has(cur)) {
+        seen.add(cur)
+        if (cur === folderId) return true
+        cur = folderParents.get(cur) ?? null
+      }
+      return false
+    })
+  }
+
+  // Proyectos a exportar desde una carpeta: todos los del subárbol, sin aplicar
+  // búsqueda ni filtros, para que la copia de seguridad sea completa.
+  let projectsInActiveSubtree = $derived.by(() => {
+    const id = activeFolderId
+    if (!id || id === 'unfiled') return []
+    return projectList.filter(p => isInSubtree(id, p))
+  })
 
   function toggleExpanded(id: string) {
     const s = new Set(expandedFolders)
@@ -423,6 +460,100 @@
     } catch (e) {
       console.error('Export failed:', e)
     }
+  }
+
+  function sanitizeFileName(name: string): string {
+    return name.replace(/[<>:"/\\|?*\u0000-\u001F]/g, '_').trim() || 'carpeta'
+  }
+
+  /**
+   * Copia de seguridad de varios proyectos en un único fichero JSON.
+   * Solo lectura: no se invoca ningún comando que modifique la base de datos,
+   * los vídeos ni la licencia. El único destino es el archivo elegido por el usuario.
+   */
+  async function writeProjectsBackup(
+    projects: Project[],
+    foldersToInclude: Folder[],
+    scope: ProjectsBackup['scope'],
+    defaultFileName: string
+  ) {
+    if (!get(hasFullAccess) || exporting) return
+    exporting = true
+    exportMessage = ''
+    exportError = false
+    try {
+      const path = await save({
+        defaultPath: defaultFileName,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (!path) return
+
+      // Se conservan las botoneras usadas por estos proyectos (configuración
+      // necesaria para restaurar los botones y las definiciones de detalle).
+      const allBotoneras = await invoke<Botonera[]>('get_botoneras')
+      const usedIds = new Set(projects.map(p => p.botonera_id).filter((id): id is string => !!id))
+      const botoneras = usedIds.size > 0 ? allBotoneras.filter(b => usedIds.has(b.id)) : allBotoneras
+
+      const botoneraEntries: ProjectsBackup['botoneras'] = []
+      for (const botonera of botoneras) {
+        const [buttons, detalleDefs] = await Promise.all([
+          invoke<TagButton[]>('get_buttons', { botoneraId: botonera.id }),
+          invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: botonera.id }),
+        ])
+        botoneraEntries.push({ botonera, buttons, detalle_defs: detalleDefs })
+      }
+
+      const projectEntries: ProjectsBackup['projects'] = []
+      for (const project of projects) {
+        const [events, drawingJson] = await Promise.all([
+          invoke<TagEvent[]>('get_events', { projectId: project.id }),
+          invoke<string | null>('get_drawing', { projectId: project.id }),
+        ])
+        projectEntries.push({ project, events, drawing_json: drawingJson })
+      }
+
+      const backup: ProjectsBackup = {
+        format: 'scua-projects-backup',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        scope,
+        folders: foldersToInclude,
+        botoneras: botoneraEntries,
+        projects: projectEntries,
+      }
+      await invoke('write_export_file', { path, content: JSON.stringify(backup, null, 2) })
+
+      const target = scope.type === 'all' ? 'todos los proyectos' : `la carpeta "${scope.folder_path}"`
+      exportMessage = `Copia de seguridad de ${target} guardada (${projects.length} proyecto${projects.length === 1 ? '' : 's'}).`
+    } catch (e) {
+      console.error('Bulk export failed:', e)
+      exportError = true
+      exportMessage = `No se pudo completar la exportación: ${String(e)}`
+    } finally {
+      exporting = false
+    }
+  }
+
+  // Copia de seguridad de TODOS los proyectos, incluida la jerarquía de carpetas.
+  async function exportAllProjects() {
+    await writeProjectsBackup(projectList, folders, { type: 'all' }, 'SCUA_respaldo_proyectos.json')
+  }
+
+  // Copia de seguridad de una carpeta concreta y todas sus subcarpetas.
+  async function exportFolder(folderId: string) {
+    const folder = folderById(folderId)
+    if (!folder) return
+    await writeProjectsBackup(
+      projectList.filter(p => isInSubtree(folderId, p)),
+      foldersInSubtree(folderId),
+      { type: 'folder', folder_id: folderId, folder_path: folderPathName(folderId) },
+      `SCUA_${sanitizeFileName(folder.name)}.json`
+    )
+  }
+
+  async function exportActiveFolder() {
+    if (!activeFolderId || activeFolderId === 'unfiled') return
+    await exportFolder(activeFolderId)
   }
 
   async function importProject() {
@@ -878,8 +1009,43 @@ select-none">
       >
         Importar
       </button>
+      <div class="w-px h-6 bg-border-light mx-1"></div>
+      <button
+        type="button"
+        onclick={exportAllProjects}
+        disabled={!$hasFullAccess || exporting || loading || projectList.length === 0}
+        class="px-3 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-sm rounded-lg transition-colors whitespace-nowrap"
+        title={!$hasFullAccess ? 'Activa una licencia para exportar' : 'Guardar todos los proyectos en un único fichero (copia de seguridad)'}
+      >
+        {exporting ? 'Exportando...' : 'Exportar todo'}
+      </button>
+      {#if activeFolderId && activeFolderId !== 'unfiled'}
+        <button
+          type="button"
+          onclick={exportActiveFolder}
+          disabled={!$hasFullAccess || exporting || loading || projectsInActiveSubtree.length === 0}
+          class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-sm rounded-lg transition-colors whitespace-nowrap"
+          title="Exportar los proyectos de esta carpeta y todas sus subcarpetas"
+        >
+          Exportar carpeta ({projectsInActiveSubtree.length})
+        </button>
+      {/if}
     </div>
   </header>
+
+  {#if exportMessage}
+    {#if exportError}
+      <div class="px-4 py-2 text-sm flex-shrink-0 border-b bg-red-900/30 text-red-300 border-red-800/50 flex items-center gap-3" role="status">
+        <span>{exportMessage}</span>
+        <button type="button" onclick={() => exportMessage = ''} class="ml-auto opacity-70 hover:opacity-100" title="Cerrar">✕</button>
+      </div>
+    {:else}
+      <div class="px-4 py-2 text-sm flex-shrink-0 border-b bg-green-900/30 text-green-300 border-green-800/50 flex items-center gap-3" role="status">
+        <span>{exportMessage}</span>
+        <button type="button" onclick={() => exportMessage = ''} class="ml-auto opacity-70 hover:opacity-100" title="Cerrar">✕</button>
+      </div>
+    {/if}
+  {/if}
 
   <div class="flex flex-1 min-h-0">
     <!-- Sidebar: árbol de carpetas -->
@@ -950,7 +1116,7 @@ select-none">
                 onclick={() => activeFolderId = folder.id}
                 role="button"
                 tabindex="0"
-                class="w-full flex items-center gap-1 pr-14 py-1.5 rounded-lg text-sm transition-colors hover:bg-surface-raised cursor-pointer"
+                class="w-full flex items-center gap-1 pr-20 py-1.5 rounded-lg text-sm transition-colors hover:bg-surface-raised cursor-pointer"
                 class:text-content-inverse={activeFolderId === folder.id}
                 class:bg-primary={activeFolderId === folder.id}
                 class:ring-2={dragOverTarget === folder.id}
@@ -983,6 +1149,13 @@ select-none">
                 <span class="text-[11px] opacity-70 flex-shrink-0">{countInFolder(folder.id)}</span>
               </div>
               <div class="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5 opacity-0 group-hover:opacity-100">
+                <button
+                  type="button"
+                  onclick={(e) => { e.stopPropagation(); exportFolder(folder.id) }}
+                  disabled={!$hasFullAccess || exporting}
+                  class="w-5 h-5 flex items-center justify-center rounded text-blue-400 hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed bg-surface-hover"
+                  title={!$hasFullAccess ? 'Activa una licencia para exportar' : 'Exportar esta carpeta y sus subcarpetas'}
+                >⇩</button>
                 <button
                   type="button"
                   onclick={(e) => { e.stopPropagation(); startCreateFolder(folder.id) }}
