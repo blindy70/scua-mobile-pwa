@@ -8,6 +8,7 @@
   import type { Project, TagEvent, TagButton, Botonera, DetalleDef } from '../types'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from '../stores/botoneraStore'
   import { videoPath, currentTime, isPlaying } from '../stores/videoStore'
+  import { getMediaTime } from '../stores/mediaClock'
   import { selectedEventIds } from '../stores/eventStore'
   import { get } from 'svelte/store'
   import { emit, listen } from '@tauri-apps/api/event'
@@ -228,15 +229,19 @@
     })
   })
 
-  async function handleTag(btn: TagButton, detalleValues?: Record<string, string>, fromLink?: boolean, origin?: { action: string; detalles?: Record<string, string> }) {
+  async function handleTag(btn: TagButton, detalleValues?: Record<string, string>, fromLink?: boolean, origin?: { action: string; detalles?: Record<string, string> }, atTime?: number) {
     const proj = get(currentProject)
     if (!proj || !get(videoPath)) return
     if (!get(hasFullAccess)) return
 
+    // Un clic (y todos sus botones enlazados) comparte un único instante:
+    // el capturado en la ventana de origen al producirse la pulsación.
+    const tagTime = atTime ?? getMediaTime()
+
     if (btn.mode === 'manual') {
       const existing = activeRecordings.get(btn.code)
       if (existing !== undefined) {
-        const end = get(currentTime)
+        const end = tagTime
         const pending = pendingManualDetalles.get(btn.code)
         const recOrigin = manualOrigin.get(btn.code)
         const endOrigin = fromLink ? origin : undefined
@@ -266,7 +271,7 @@
         addEvent(event)
         saveEvent(event)
       } else {
-        activeRecordings.set(btn.code, get(currentTime))
+        activeRecordings.set(btn.code, tagTime)
         activeRecordings = new Map(activeRecordings)
         if (detalleValues) {
           pendingManualDetalles.set(btn.code, detalleValues)
@@ -276,13 +281,13 @@
         manualOrigin.set(btn.code, { action: startOrigin?.action ?? 'manual', detallesJson: startOrigin?.detalles ? JSON.stringify(startOrigin.detalles) : undefined })
         manualOrigin = new Map(manualOrigin)
       }
-      if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
       if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
     if (btn.mode === 'etiqueta') {
-      const t = get(currentTime)
+      const t = tagTime
       const event: TagEvent = {
         id: crypto.randomUUID(),
         project_id: proj.id,
@@ -297,12 +302,12 @@
       }
       addEvent(event)
       saveEvent(event)
-      if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
       if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
-    const now = get(currentTime)
+    const now = tagTime
     const start = Math.max(0, now - btn.pre_seconds)
     const end = Math.max(start + 0.5, now + btn.post_seconds)
     const event: TagEvent = {
@@ -319,18 +324,20 @@
     }
     addEvent(event)
     saveEvent(event)
-    if (!fromLink) triggerLinks(btn, detalleValues)
+    if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
     if (!get(isPlaying)) isPlaying.set(true)
   }
 
-  function triggerLinks(btn: TagButton, detalleValues?: Record<string, string>) {
+  function triggerLinks(btn: TagButton, detalleValues?: Record<string, string>, tagTime: number = getMediaTime()) {
     let linkIds: string[]
     try { linkIds = JSON.parse(btn.links) } catch { return }
     const btns = get(currentBotoneraButtons)
     const origin = { action: btn.accion ?? '', detalles: detalleValues }
     for (const id of linkIds) {
       const target = btns.find(b => b.id === id)
-      if (target) handleTag(target, undefined, true, origin)
+      // Se reutiliza el instante de la pulsación original para que el evento
+      // enlazado no se registre más tarde por el recorrido entre ventanas.
+      if (target) handleTag(target, undefined, true, origin, tagTime)
     }
   }
 
@@ -703,8 +710,8 @@
     listen('botonera:ready', () => {
       emitBotoneraInit()
     }).then(u => cleanups.push(u))
-    listen<{ button: TagButton; detalle_values?: Record<string, string> }>('botonera:click', (ev) => {
-      handleTag(ev.payload.button, ev.payload.detalle_values)
+    listen<{ button: TagButton; detalle_values?: Record<string, string>; time?: number }>('botonera:click', (ev) => {
+      handleTag(ev.payload.button, ev.payload.detalle_values, false, undefined, ev.payload.time)
     }).then(u => cleanups.push(u))
     const onKey = (e: KeyboardEvent) => {
       if (e.code !== 'Space') return

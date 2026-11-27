@@ -6,7 +6,8 @@
   import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { confirm } from '@tauri-apps/plugin-dialog'
   import type { TagButton, TagEvent, Botonera, Project, DetalleDef } from '../types'
-  import { videoPath, currentTime, isPlaying } from '../stores/videoStore'
+  import { videoPath, isPlaying } from '../stores/videoStore'
+  import { getMediaTime } from '../stores/mediaClock'
   import { addEvent } from '../stores/eventStore'
   import { currentProject } from '../stores/projectStore'
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from '../stores/botoneraStore'
@@ -177,8 +178,8 @@
 
   onMount(async () => {
     await loadBotoneras()
-    unlistenFloatingClick = await listen<{ button: TagButton; detalle_values?: Record<string, string> }>('botonera:click', (ev) => {
-      handleTag(ev.payload.button, ev.payload.detalle_values)
+    unlistenFloatingClick = await listen<{ button: TagButton; detalle_values?: Record<string, string>; time?: number }>('botonera:click', (ev) => {
+      handleTag(ev.payload.button, ev.payload.detalle_values, false, undefined, ev.payload.time)
     })
     await listen('botonera:ready', () => {
       emit('botonera:init', {
@@ -252,15 +253,19 @@
     }
   }
 
-  async function handleTag(btn: TagButton, detalleValues?: Record<string, string>, fromLink?: boolean, origin?: { action: string; detalles?: Record<string, string> }) {
+  async function handleTag(btn: TagButton, detalleValues?: Record<string, string>, fromLink?: boolean, origin?: { action: string; detalles?: Record<string, string> }, atTime?: number) {
     const proj = $currentProject
     if (!proj || !$videoPath) return
     if (!get(hasFullAccess)) return
 
+    // Un clic (y todos sus botones enlazados) comparte un único instante:
+    // el capturado en la ventana de origen al producirse la pulsación.
+    const tagTime = atTime ?? getMediaTime()
+
     if (btn.mode === 'manual') {
       const existing = activeRecordings.get(btn.code)
       if (existing !== undefined) {
-        const end = $currentTime
+        const end = tagTime
         const pending = pendingManualDetalles.get(btn.code)
         const recOrigin = manualOrigin.get(btn.code)
         const endOrigin = fromLink ? origin : undefined
@@ -290,7 +295,7 @@
         addEvent(event)
         saveEvent(event)
       } else {
-        activeRecordings.set(btn.code, $currentTime)
+        activeRecordings.set(btn.code, tagTime)
         activeRecordings = new Map(activeRecordings)
         if (detalleValues) {
           pendingManualDetalles.set(btn.code, detalleValues)
@@ -300,13 +305,13 @@
         manualOrigin.set(btn.code, { action: startOrigin?.action ?? 'manual', detallesJson: startOrigin?.detalles ? JSON.stringify(startOrigin.detalles) : undefined })
         manualOrigin = new Map(manualOrigin)
       }
-      if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
       if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
     if (btn.mode === 'etiqueta') {
-      const t = $currentTime
+      const t = tagTime
       const event: TagEvent = {
         id: crypto.randomUUID(),
         project_id: proj.id,
@@ -321,12 +326,12 @@
       }
       addEvent(event)
       saveEvent(event)
-      if (!fromLink) triggerLinks(btn, detalleValues)
+      if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
       if (!get(isPlaying)) isPlaying.set(true)
       return
     }
 
-    const now = $currentTime
+    const now = tagTime
     const start = Math.max(0, now - btn.pre_seconds)
     const end = Math.max(start + 0.5, now + btn.post_seconds)
 
@@ -345,17 +350,19 @@
 
     addEvent(event)
     saveEvent(event)
-    if (!fromLink) triggerLinks(btn, detalleValues)
+    if (!fromLink) triggerLinks(btn, detalleValues, tagTime)
     if (!get(isPlaying)) isPlaying.set(true)
   }
 
-  function triggerLinks(btn: TagButton, detalleValues?: Record<string, string>) {
+  function triggerLinks(btn: TagButton, detalleValues?: Record<string, string>, tagTime: number = getMediaTime()) {
     let linkIds: string[]
     try { linkIds = JSON.parse(btn.links) } catch { return }
     const origin = { action: btn.accion ?? '', detalles: detalleValues }
     for (const id of linkIds) {
       const target = buttons.find(b => b.id === id)
-      if (target) handleTag(target, undefined, true, origin)
+      // Se reutiliza el instante de la pulsación original para que el evento
+      // enlazado no se registre más tarde por el recorrido entre ventanas.
+      if (target) handleTag(target, undefined, true, origin, tagTime)
     }
   }
 

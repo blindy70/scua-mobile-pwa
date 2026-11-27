@@ -6,6 +6,7 @@
   import { getCurrentWebviewWindow } from '@tauri-apps/api/webviewWindow'
   import { selectedBotoneraId, currentBotoneraButtons } from '../stores/botoneraStore'
   import { isPlaying } from '../stores/videoStore'
+  import { getMediaTime } from '../stores/mediaClock'
   import ZonedButton from './ZonedButton.svelte'
   import { computeZoneGrid, parseZoneNames } from '../utils/detalleZones'
 
@@ -157,7 +158,10 @@
   }
 
   async function handleTag(btn: TagButton, detalleValues?: Record<string, string>) {
-    await emit('botonera:click', { button: btn, detalle_values: detalleValues })
+    // Se captura aquí, en el instante de la pulsación (ratón o atajo), y se
+    // reutiliza en la ventana que crea el evento, incluidos los botones enlazados.
+    const time = getMediaTime()
+    await emit('botonera:click', { button: btn, detalle_values: detalleValues, time })
   }
 
   function handleKeydown(e: KeyboardEvent) {
