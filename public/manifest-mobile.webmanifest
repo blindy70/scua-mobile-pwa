@@ -1,0 +1,15 @@
+{
+  "name": "SCUA Móvil - Registro en directo",
+  "short_name": "SCUA Directo",
+  "description": "Registro de pulsaciones en directo y exportación de log para sincronizar en SCUA.",
+  "start_url": "/mobile.html",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "landscape",
+  "background_color": "#111827",
+  "theme_color": "#111827",
+  "icons": [
+    { "src": "/favicon.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/logo.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
