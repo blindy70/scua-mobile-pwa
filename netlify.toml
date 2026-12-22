@@ -7,5 +7,3 @@
   environment = {
     NODE_OPTIONS = "--max-old-space-size=1024"
   }
-[[plugins]]
-  id = "svelte"
