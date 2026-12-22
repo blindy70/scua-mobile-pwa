@@ -98,7 +98,7 @@ import { get } from 'svelte/store'
     if (!videoEl) return
     const unsubTime = currentTime.subscribe(t => {
       if ($isLive) return
-      if (videoEl && Math.abs(videoEl.currentTime - t) > 0.1) {
+      if (videoEl && Math.abs(videoEl.currentTime - t) > 0.25) {
         videoEl.currentTime = t
       }
     })
@@ -114,22 +114,31 @@ import { get } from 'svelte/store'
     return () => { unsubTime(); unsubPlay(); unsubVol() }
   })
 
+  function maybeHandleSegmentEnd() {
+    if (!videoEl) return false
+    const segEnd = get(segmentEndTime)
+    if (segEnd === null || get(isLive)) return false
+    // Skip auto-stop when near the actual end of the video (last event in a batch / end of file)
+    const atVideoEnd = videoEl.duration > 0 && segEnd >= videoEl.duration - 0.5
+    if (videoEl.currentTime < segEnd || atVideoEnd) return false
+    videoEl.pause()
+    isPlaying.set(false)
+    // Stay at event end (do not jump back to start). advancePresentation() will
+    // move to next event when in presentation mode.
+    videoEl.currentTime = segEnd
+    currentTime.set(segEnd)
+    lastPublishedTime = segEnd
+    segmentEndTime.set(null)
+    advancePresentation()
+    return true
+  }
+
   $effect(() => {
-    if (!videoEl) return
-    const segEnd = $segmentEndTime
-    if (segEnd === null || $isLive) return
-    const el = videoEl
-    const check = () => {
-      if (el.currentTime >= segEnd) {
-        el.currentTime = segEnd
-        currentTime.set(segEnd)
-        el.pause()
-        isPlaying.set(false)
-        segmentEndTime.set(null)
-        advancePresentation()
-      }
-    }
-    const timer = setInterval(check, 50)
+    const end = $segmentEndTime
+    const activeId = $activeEventId
+    const playing = $isPlaying
+    if (!end || !activeId || !playing || $isLive) return
+    const timer = setInterval(() => { maybeHandleSegmentEnd() }, 100)
     return () => clearInterval(timer)
   })
 
@@ -210,7 +219,7 @@ import { get } from 'svelte/store'
         }
       }
     }
-    const timer = setInterval(check, 50)
+    const timer = setInterval(check, 100)
     return () => clearInterval(timer)
   })
 
@@ -255,21 +264,23 @@ import { get } from 'svelte/store'
     for (const fn of cleanups) fn()
   })
 
+  let lastPublishedTime = -1
+  let lastPublishedDuration = -1
+
   function handleTimeUpdate() {
     if (!videoEl || $isLive) return
-    currentTime.set(videoEl.currentTime)
-    if (videoEl.duration && !isNaN(videoEl.duration)) {
-      videoDuration.set(videoEl.duration)
+    const t = videoEl.currentTime
+    // Throttle cross-window sync: publish on >=150ms change or while paused.
+    if (!get(isPlaying) || Math.abs(t - lastPublishedTime) >= 0.15) {
+      currentTime.set(t)
+      lastPublishedTime = t
     }
-    const segEnd = $segmentEndTime
-    if (segEnd !== null && videoEl.currentTime >= segEnd) {
-      videoEl.currentTime = segEnd
-      currentTime.set(segEnd)
-      videoEl.pause()
-      isPlaying.set(false)
-      segmentEndTime.set(null)
-      advancePresentation()
+    const dur = videoEl.duration
+    if (dur && !isNaN(dur) && Math.abs(dur - lastPublishedDuration) > 0.05) {
+      videoDuration.set(dur)
+      lastPublishedDuration = dur
     }
+    maybeHandleSegmentEnd()
   }
 
   function handlePlay() { isPlaying.set(true) }

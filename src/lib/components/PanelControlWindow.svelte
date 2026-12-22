@@ -12,7 +12,7 @@
   import { selectedEventIds } from '../stores/eventStore'
   import { get } from 'svelte/store'
   import { emit, listen } from '@tauri-apps/api/event'
-  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect, ANALYSIS_WINDOWS, setupAnalysisWindowGroup } from '../stores/windowMonitor'
+  import { setupSyncInitResponder, emitReady, setupBackgroundFlush, closeWindowsMarked, markAllAnalysisClosing, captureWindowRects, applyWindowRect, defaultWindowRect, ANALYSIS_WINDOWS, setupAnalysisWindowGroup, suspendGroupManagement } from '../stores/windowMonitor'
   import { layoutProfiles, saveProfile, updateProfileRects, deleteProfile, setLastUsedId, getProfile, type LayoutProfile, PROFILE_LABELS } from '../stores/layoutProfiles'
   import { timelineZoom, zoomForProject, saveZoomForProject } from '../stores/timelineStore'
   import { saveEvent, saveProject as persistSaveProject, deleteProjectPersist, flushQueue } from '../stores/persistence'
@@ -134,6 +134,7 @@
   let livePreset = $state<keyof typeof LIVE_PRESETS>('1080p25')
   let liveDetecting = $state(false)
   let liveStartError = $state('')
+  let closingPanel = false
   let storageFreeBytes = $state<number | null>(null)
   let finalizingLive = $state(false)
   let finalizeStatus = $state('')
@@ -449,35 +450,55 @@
 
   function setupPanelQuitHandler() {
     const win = getCurrentWebviewWindow()
+    let allowClose = false
     win.onCloseRequested(async (e) => {
-      if (!(await resolveActiveLiveOnExit())) {
-        e.preventDefault()
-        return
+      if (allowClose) return
+      e.preventDefault()
+      if (closingPanel) return
+      closingPanel = true
+      const releaseGroup = suspendGroupManagement()
+      try {
+        if (!(await resolveActiveLiveOnExit())) {
+          closingPanel = false
+          return
+        }
+        markAllAnalysisClosing()
+        saveSessionPosition()
+        try { await flushQueue(4000) } catch {}
+        try { await publish(EVT_APP_QUIT, {}) } catch {}
+        allowClose = true
+        await win.close()
+      } catch {
+        allowClose = false
+        closingPanel = false
+      } finally {
+        if (!allowClose) releaseGroup()
       }
-      markAllAnalysisClosing()
-      saveSessionPosition()
-      try { await flushQueue(4000) } catch {}
-      try { await publish(EVT_APP_QUIT, {}) } catch {}
     })
   }
 
   async function resolveActiveLiveOnExit(): Promise<boolean> {
     const proj = currentProj
     if (!proj || proj.source_type !== 'live' || !get(liveRecordingActive)) return true
-    const wantFinalize = await confirm(
-      'Hay una grabación en directo activa.\n\n¿Quieres FINALIZARLA antes de salir?\n(Aceptar = guardar el vídeo · Cancelar = ver otras opciones)',
-      { title: 'Grabación en directo', kind: 'warning' },
-    )
-    if (wantFinalize) {
-      await finishLive(true)
-      return true
+    const releaseGroup = suspendGroupManagement()
+    try {
+      const wantFinalize = await confirm(
+        'Hay una grabaci?n en directo activa.\n\n?Quieres FINALIZARLA antes de salir?\n(Aceptar = guardar el v?deo ? Cancelar = ver otras opciones)',
+        { title: 'Grabaci?n en directo', kind: 'warning' },
+      )
+      if (wantFinalize) {
+        await finishLive(true)
+        return true
+      }
+      const wantDiscard = await confirm('?Descartar la grabaci?n y salir? El v?deo se perder?.', { title: 'Grabaci?n en directo', kind: 'warning' })
+      if (wantDiscard) {
+        await discardLive(true)
+        return true
+      }
+      return false
+    } finally {
+      releaseGroup()
     }
-    const wantDiscard = await confirm('¿Descartar la grabación y salir? El vídeo se perderá.', { title: 'Grabación en directo', kind: 'warning' })
-    if (wantDiscard) {
-      await discardLive(true)
-      return true
-    }
-    return false
   }
 
   async function detectLiveDevices() {

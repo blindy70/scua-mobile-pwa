@@ -4,6 +4,7 @@
   import { confirm, open, save } from '@tauri-apps/plugin-dialog'
   import { writeTextFile, readTextFile } from '@tauri-apps/plugin-fs'
   import type { Botonera, TagButton, DetalleDef } from '../types'
+  import type { MobileBotoneraFile, MobileBotoneraButton } from '../utils/liveLog'
   import VisualButtonEditor from './VisualButtonEditor.svelte'
   import DetalleDefEditor from './DetalleDefEditor.svelte'
   import { botoneras } from '../stores/botoneraStore'
@@ -190,6 +191,63 @@
     }
   }
 
+  async function exportMobileBotonera(bot: Botonera) {
+    if (!get(hasFullAccess)) return
+    try {
+      const [btns, defs] = await Promise.all([
+        invoke<TagButton[]>('get_buttons', { botoneraId: bot.id }),
+        invoke<DetalleDef[]>('get_detalle_defs', { botoneraId: bot.id }),
+      ])
+      const buttons: MobileBotoneraButton[] = btns
+        .slice()
+        .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0))
+        .map(b => ({
+          id: b.id,
+          code: b.code,
+          label: b.label,
+          color: b.color,
+          mode: b.mode,
+          pre_seconds: b.pre_seconds || 0,
+          post_seconds: b.post_seconds || 0,
+          sort_order: b.sort_order,
+          x: b.x,
+          y: b.y,
+          width: b.width,
+          height: b.height,
+          atajo: b.atajo,
+          accion: b.accion,
+          links: b.links,
+          detalles: b.detalles,
+          detalle_mode: b.detalle_mode,
+          detalle_order: b.detalle_order,
+          detalle_zone_names: b.detalle_zone_names,
+          detalle_atajos: b.detalle_atajos,
+        }))
+      const detalle_defs = defs.map(d => ({
+        id: d.id,
+        botonera_id: d.botonera_id,
+        name: d.name,
+        options: d.options,
+      }))
+      const data: MobileBotoneraFile = {
+        format: 'scua-mobile-botonera',
+        version: 1,
+        exported_at: new Date().toISOString(),
+        botonera: { id: bot.id, name: bot.name },
+        detalle_defs,
+        buttons,
+      }
+      const path = await save({
+        defaultPath: `scua-mobile-botonera-${bot.name.replace(/[^a-z0-9-_]/gi, '-')}.v1.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (!path) return
+      await writeTextFile(path, JSON.stringify(data, null, 2))
+    } catch (e) {
+      console.error('Failed to export mobile botonera:', e)
+    }
+  }
+
   async function exportBotoneraCsv(bot: Botonera) {
     if (!get(hasFullAccess)) return
     try {
@@ -370,6 +428,15 @@ select-none">
                       class="px-3 py-1.5 bg-green-600 hover:bg-green-500 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-xs rounded-lg transition-colors"
                     >
                       JSON
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => exportMobileBotonera(bot)}
+                      disabled={!$hasFullAccess}
+                      title="Exportar botonera para la app móvil (incluye detalles y zonas)"
+                      class="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-600 disabled:opacity-40 disabled:cursor-not-allowed text-content-inverse text-xs rounded-lg transition-colors"
+                    >
+                      Móvil
                     </button>
                     <button
                       type="button"

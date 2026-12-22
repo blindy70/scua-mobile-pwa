@@ -26,7 +26,7 @@
   import { selectedBotoneraId, botoneras, currentBotoneraButtons } from './lib/stores/botoneraStore'
   import { floatingBotoneraOpen } from './lib/stores/floatingStore'
   import { activeEventId, segmentEndTime, projectStrokes } from './lib/stores/uiStore'
-  import { setupMainWindowQuitHandler, setupBackgroundFlush, closeWindowMarked, defaultWindowRect } from './lib/stores/windowMonitor'
+  import { setupMainWindowQuitHandler, setupBackgroundFlush, closeWindowMarked, defaultWindowRect, suspendGroupManagement } from './lib/stores/windowMonitor'
   import { getProfile } from './lib/stores/layoutProfiles'
   import { timelineZoom, zoomForProject, saveZoomForProject } from './lib/stores/timelineStore'
   import { EVT_PROJECTS_OPEN } from './lib/stores/syncBus'

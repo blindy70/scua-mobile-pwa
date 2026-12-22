@@ -92,16 +92,30 @@ pub fn cut_clip(clip: &ClipExport, resource_dir: &Path) -> Result<String, String
     let output_dir = Path::new(&clip.output_path).parent().unwrap();
     std::fs::create_dir_all(output_dir).map_err(|e| format!("Failed to create output dir: {}", e))?;
 
-    let start_str = format!("{:.3}", clip.start_time);
-    let duration_str = format!("{:.3}", clip.end_time - clip.start_time);
+    // Two-step seek for frame-accurate cuts (avoids keyframe pre-roll from `-ss`+copy).
+    let preseek = (clip.start_time - 10.0).max(0.0);
+    let inner_seek = (clip.start_time - preseek).max(0.0);
+    let duration = (clip.end_time - clip.start_time).max(0.0);
+    let preseek_str = format!("{:.3}", preseek);
+    let inner_str = format!("{:.3}", inner_seek);
+    let duration_str = format!("{:.3}", duration);
 
     let output = Command::new(ffmpeg)
         .args([
-            "-ss", &start_str,
+            "-y",
+            "-ss", &preseek_str,
             "-i", &clip.input_path,
+            "-ss", &inner_str,
             "-t", &duration_str,
-            "-c", "copy",
+            "-map", "0:v:0?",
+            "-map", "0:a?",
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "23",
+            "-c:a", "aac",
+            "-b:a", "128k",
             "-avoid_negative_ts", "make_zero",
+            "-movflags", "+faststart",
             &clip.output_path,
         ])
         .output()
@@ -139,14 +153,26 @@ pub fn merge_clips_batch(clips: &[ClipExport], output_path: &str, resource_dir: 
     let mut list_file = String::new();
     for (i, clip) in clips.iter().enumerate() {
         let part_path = temp_dir.join(format!("part{}.mp4", i));
-        let start_str = format!("{:.3}", clip.start_time);
-        let duration_str = format!("{:.3}", clip.end_time - clip.start_time);
+        let preseek = (clip.start_time - 10.0).max(0.0);
+        let inner_seek = (clip.start_time - preseek).max(0.0);
+        let duration = (clip.end_time - clip.start_time).max(0.0);
+        let preseek_str = format!("{:.3}", preseek);
+        let inner_str = format!("{:.3}", inner_seek);
+        let duration_str = format!("{:.3}", duration);
         let status = Command::new(&ffmpeg)
             .args([
-                "-ss", &start_str,
+                "-y",
+                "-ss", &preseek_str,
                 "-i", &clip.input_path,
+                "-ss", &inner_str,
                 "-t", &duration_str,
-                "-c", "copy",
+                "-map", "0:v:0?",
+                "-map", "0:a?",
+                "-c:v", "libx264",
+                "-preset", "veryfast",
+                "-crf", "23",
+                "-c:a", "aac",
+                "-b:a", "128k",
                 "-avoid_negative_ts", "make_zero",
                 part_path.to_str().unwrap(),
             ])

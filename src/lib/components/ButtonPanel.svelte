@@ -181,12 +181,13 @@
     unlistenFloatingClick = await listen<{ button: TagButton; detalle_values?: Record<string, string>; time?: number }>('botonera:click', (ev) => {
       handleTag(ev.payload.button, ev.payload.detalle_values, false, undefined, ev.payload.time)
     })
-    await listen('botonera:ready', () => {
+    const unlistenReady = await listen('botonera:ready', () => {
       emit('botonera:init', {
         buttons,
         activeRecordings: Object.fromEntries(activeRecordings),
       })
     })
+    unlisteners.push(unlistenReady)
     // Auto-recover floating window if state says it was open (page reloaded)
     try {
       if (localStorage.getItem('scua:floatingOpen') && !floatingWindow) {

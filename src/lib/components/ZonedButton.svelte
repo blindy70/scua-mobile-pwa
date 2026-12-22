@@ -2,7 +2,7 @@
   import type { DetalleDef, TagButton } from '../types'
   import { computeZoneGrid, parseZoneNames } from '../utils/detalleZones'
 
-  let { btn, detalleDefs, x, y, w, h, recording, onTag }: {
+  let { btn, detalleDefs, x, y, w, h, recording, onTag, showLabel = false }: {
     btn: TagButton
     detalleDefs: DetalleDef[]
     x: number
@@ -11,6 +11,7 @@
     h: number
     recording: boolean
     onTag: (btn: TagButton, detalleValues?: Record<string, string>) => void
+    showLabel?: boolean
   } = $props()
 
   let grid = $derived(computeZoneGrid(btn, detalleDefs))
@@ -85,7 +86,7 @@
         title={`${btn.label || btn.code} (sin detalle)`}
         class="absolute inset-x-0 top-0 flex items-center justify-center overflow-hidden px-1 leading-tight shadow-sm cursor-pointer hover:bg-white/15 transition-colors border-b border-white/25"
         style="height:{nf * 100}%;background:rgba(0,0,0,0.35);font-size:{topFont}px;text-shadow:0 1px 2px rgba(0,0,0,0.6)"
-      ><span class="truncate" style="min-width:0;max-width:100%">{btn.code}</span></button>
+      ><span class="truncate" style="min-width:0;max-width:100%">{btn.code}</span>{#if showLabel && btn.label && btn.label !== btn.code}<span class="truncate block opacity-90" style="min-width:0;max-width:100%;font-size:{Math.max(7, topFont * 0.55)}px">{btn.label}</span>{/if}</button>
       {#each grid.cells as cell}
         <button
           type="button"
@@ -115,6 +116,9 @@
         style="left:50%;top:50%;transform:translate(-50%,-50%);width:{badge}px;height:{badge}px;background:rgba(0,0,0,0.35);font-size:{badgeFont}px"
       >
         <span class="leading-tight text-center px-0.5 truncate max-w-full">{btn.code}</span>
+        {#if showLabel && btn.label && btn.label !== btn.code}
+          <span class="leading-tight text-center px-0.5 truncate max-w-full opacity-90" style="font-size:{Math.max(6, badgeFont * 0.8)}px">{btn.label}</span>
+        {/if}
         {#if btn.atajo}
           <kbd class="opacity-80 font-mono mt-0.5" style="font-size:{Math.max(6, kbdFont)}px">{btn.atajo}</kbd>
         {/if}
@@ -132,6 +136,9 @@
     style="background-color:{btn.color};left:{x}px;top:{y}px;width:{w}px;height:{h}px;font-size:{baseFont}px"
   >
     <span class="leading-tight text-center px-1 truncate max-w-full">{btn.code}</span>
+    {#if showLabel && btn.label && btn.label !== btn.code}
+      <span class="leading-tight text-center px-1 truncate max-w-full opacity-90" style="font-size:{Math.max(8, baseFont * 0.5)}px">{btn.label}</span>
+    {/if}
     {#if btn.atajo}
       <kbd class="text-[8px] opacity-80 font-mono mt-0.5" style="font-size:{kbdFont}px">{btn.atajo}</kbd>
     {/if}

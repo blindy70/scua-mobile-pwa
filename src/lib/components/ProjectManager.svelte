@@ -4,6 +4,7 @@
   import { open, confirm, save } from '@tauri-apps/plugin-dialog'
   import { readTextFile } from '@tauri-apps/plugin-fs'
   import type { Project, TagEvent, TagButton, Botonera, Folder, DetalleDef } from '../types'
+  import LiveLogImportModal from './LiveLogImportModal.svelte'
   import { hasFullAccess } from '../stores/licenseStore'
   import { get } from 'svelte/store'
 
@@ -597,6 +598,7 @@
     }
   }
 
+  let showLiveImport = $state(false)
   let showCreate = $state(false)
   let creating = $state(false)
   let newName = $state('')
@@ -1001,6 +1003,14 @@ select-none">
         class="px-3 py-1.5 bg-primary hover:bg-primary-hover text-content-inverse text-sm rounded-lg transition-colors"
       >
         + Nuevo proyecto
+      </button>
+      <button
+        type="button"
+        onclick={() => showLiveImport = true}
+        class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-content-inverse text-sm rounded-lg transition-colors"
+        title="Importar log de la app móvil y sincronizar con 2 anclas"
+      >
+        Importar log móvil
       </button>
       <button
         type="button"
@@ -1609,4 +1619,13 @@ select-none">
       </div>
     </div>
   </div>
+{/if}
+
+{#if showLiveImport}
+  <LiveLogImportModal
+    projects={projectList}
+    activeFolderId={activeFolderId ?? ''}
+    onClose={() => showLiveImport = false}
+    onImported={(proj) => { showLiveImport = false; onAnalyze?.(proj) }}
+  />
 {/if}

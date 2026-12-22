@@ -235,31 +235,40 @@ export function setupMainWindowQuitHandler(): () => void {
   const win = getCurrentWebviewWindow()
   if (win.label !== 'main') return () => {}
   let closing = false
+  let prompting = false
   const unlistenPromise = win.onCloseRequested(async (e) => {
     if (closing) return
     e.preventDefault()
-    const open = await findOpenWindows(SIBLING_LABELS)
-    try { await flushQueue(4000) } catch {}
-    if (open.length === 0) {
+    if (prompting) return
+    prompting = true
+    const releaseGroup = suspendGroupManagement()
+    try {
+      const open = await findOpenWindows(SIBLING_LABELS)
+      try { await flushQueue(4000) } catch {}
+      if (open.length === 0) {
+        markAllAnalysisClosing()
+        closing = true
+        await win.close()
+        return
+      }
+      const ok = await confirm(
+        'Tienes ventanas de an?lisis abiertas. ?Seguro que quieres cerrar la aplicaci?n? Se cerrar?n todas las ventanas.',
+        { title: 'Cerrar SCUA' }
+      ).catch(() => false)
+      if (!ok) return
       markAllAnalysisClosing()
       closing = true
+      for (const label of open) {
+        try {
+          const w = await WebviewWindow.getByLabel(label)
+          if (w) await w.close()
+        } catch {}
+      }
       await win.close()
-      return
+    } finally {
+      prompting = false
+      if (!closing) releaseGroup()
     }
-    const ok = await confirm(
-      'Tienes ventanas de análisis abiertas. ¿Seguro que quieres cerrar la aplicación? Se cerrarán todas las ventanas.',
-      { title: 'Cerrar SCUA' }
-    ).catch(() => false)
-    if (!ok) return
-    markAllAnalysisClosing()
-    closing = true
-    for (const label of open) {
-      try {
-        const w = await WebviewWindow.getByLabel(label)
-        if (w) await w.close()
-      } catch {}
-    }
-    await win.close()
   })
   return () => { unlistenPromise.then(un => un?.()).catch(() => {}) }
 }
@@ -367,7 +376,7 @@ export function setupSyncInitListener(): () => void {
 
 const ANALYSIS_GROUP_LABELS = ['panel-control', 'visor', 'eventos', 'botonera']
 const GROUP_SUPPRESS_MS = 1200
-const GROUP_POLL_MS = 250
+const GROUP_POLL_MS = 1000
 const GROUP_FOCUS_DEFER_MS = 400
 const GROUP_RAISE_PUBLISH_DELAY_MS = 80
 const GROUP_MAX_RESCHEDULES = 3
@@ -376,6 +385,20 @@ let groupSuppressUntil = 0
 let groupMinimized = false
 let groupRaising = false
 let groupIgnoreSelfFocusUntil = 0
+let groupSuspendCount = 0
+
+export function suspendGroupManagement(): () => void {
+  groupSuspendCount++
+  suppressGroupReactions()
+  return () => {
+    groupSuspendCount = Math.max(0, groupSuspendCount - 1)
+    if (groupSuspendCount === 0) suppressGroupReactions()
+  }
+}
+
+function isGroupSuspended() {
+  return groupSuspendCount > 0
+}
 
 const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
 
@@ -384,37 +407,41 @@ function suppressGroupReactions() {
 }
 
 async function raiseAnalysisGroup(localLabel: string, force = false) {
-  if (groupRaising) return
+  if (groupRaising || isGroupSuspended()) return
   if (!force && Date.now() < groupSuppressUntil) return
   groupRaising = true
   suppressGroupReactions()
   try {
     void publish(EVT_GROUP_RAISE, { origin: localLabel })
     await sleep(GROUP_RAISE_PUBLISH_DELAY_MS)
+    if (isGroupSuspended()) return
     const self = await WebviewWindow.getByLabel(localLabel).catch(() => null)
     for (const label of ANALYSIS_GROUP_LABELS) {
       if (label === localLabel) continue
+      if (isGroupSuspended()) return
       try {
         const w = await WebviewWindow.getByLabel(label)
         if (!w) continue
         await w.unminimize().catch(() => {})
         await w.show().catch(() => {})
+        // Bring to front without stealing focus from the active window.
         await w.setAlwaysOnTop(true).catch(() => {})
         await w.setAlwaysOnTop(false).catch(() => {})
       } catch {}
     }
-    if (self) {
+    if (self && !isGroupSuspended()) {
+      // Reassert active window on top of siblings we just raised.
       await self.setAlwaysOnTop(true).catch(() => {})
       await self.setAlwaysOnTop(false).catch(() => {})
       try {
         if (!(await self.isFocused())) {
-          groupIgnoreSelfFocusUntil = Date.now() + 400
+          groupIgnoreSelfFocusUntil = Date.now() + 500
           await self.setFocus().catch(() => {})
         }
       } catch {}
     }
   } catch {} finally {
-    setTimeout(() => { groupRaising = false }, 300)
+    setTimeout(() => { groupRaising = false }, 350)
   }
 }
 
@@ -450,7 +477,7 @@ export function setupAnalysisWindowGroup(localLabel: string): () => void {
 
   const runRaise = (reschedules = 0) => {
     focusTimer = null
-    if (disposed) return
+    if (disposed || isGroupSuspended()) return
     if (Date.now() < groupIgnoreSelfFocusUntil) return
     if (groupMinimized) return
     if (Date.now() < groupSuppressUntil) {
@@ -464,21 +491,22 @@ export function setupAnalysisWindowGroup(localLabel: string): () => void {
         if (await win.isMinimized()) return
         if (!(await win.isFocused())) return
       } catch { return }
-      if (disposed) return
+      if (disposed || isGroupSuspended()) return
       void raiseAnalysisGroup(localLabel)
     })()
   }
 
   const scheduleRaise = () => {
+    if (isGroupSuspended()) return
     cancelPendingRaise()
     focusTimer = setTimeout(runRaise, GROUP_FOCUS_DEFER_MS)
   }
 
   const checkMinimizedSoon = () => {
     setTimeout(() => {
-      if (disposed) return
+      if (disposed || isGroupSuspended()) return
       void win.isMinimized().then(m => {
-        if (disposed || !m || selfMinimized) return
+        if (disposed || isGroupSuspended() || !m || selfMinimized) return
         selfMinimized = true
         broadcastGroupMinimize(localLabel)
       }).catch(() => {})
@@ -488,7 +516,7 @@ export function setupAnalysisWindowGroup(localLabel: string): () => void {
   void win.onFocusChanged(({ payload: focused }) => {
     if (disposed) return
     if (focused) {
-      if (Date.now() < groupIgnoreSelfFocusUntil) return
+      if (isGroupSuspended() || Date.now() < groupIgnoreSelfFocusUntil) return
       scheduleRaise()
     } else {
       checkMinimizedSoon()
@@ -518,9 +546,9 @@ export function setupAnalysisWindowGroup(localLabel: string): () => void {
   }))
 
   const poll = setInterval(() => {
-    if (disposed) return
+    if (disposed || isGroupSuspended()) return
     void win.isMinimized().then(m => {
-      if (disposed || m === selfMinimized) return
+      if (disposed || isGroupSuspended() || m === selfMinimized) return
       selfMinimized = m
       if (m) {
         broadcastGroupMinimize(localLabel)
