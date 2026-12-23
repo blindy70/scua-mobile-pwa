@@ -18,8 +18,15 @@
   const LEGACY_KEY = 'scua-mobile-live-v1'
   const CELL = 80
 
-  type Status = 'idle' | 'running' | 'ended'
+  type SessionMode = 'live' | 'grabado'
+  type Status = 'idle' | 'running' | 'paused' | 'ended'
   type View = 'botoneras' | 'proyectos' | 'registro'
+
+  interface PauseGap {
+    start_epoch_ms: number
+    end_epoch_ms: number | null // null = pausa abierta (reloj detenido en este instante)
+    reason: 'manual' | 'interrupcion'
+  }
 
   interface ActiveManual {
     press_offset_s: number
@@ -27,13 +34,19 @@
     detalle_values?: Record<string, string>
   }
 
+  interface MobileSession extends LiveLogSession {
+    mode: SessionMode
+    pauses: PauseGap[]
+  }
+
   interface MobileProject {
     id: string
     name: string
     botonera_id: string
     created_at: string
+    mode: SessionMode
     status: Status
-    session: LiveLogSession | null
+    session: MobileSession | null
     events: LiveLogEvent[]
     active: Record<string, ActiveManual>
   }
@@ -42,6 +55,8 @@
     botoneras: MobileBotoneraFile[]
     projects: MobileProject[]
     currentProjectId: string
+    view: View
+    hidden_at_epoch_ms: number | null
   }
 
   let view = $state<View>('proyectos')
@@ -51,12 +66,14 @@
   let botonera = $state<MobileBotoneraFile | null>(null)
 
   let status = $state<Status>('idle')
-  let session = $state<LiveLogSession | null>(null)
+  let mode = $state<SessionMode>('live')
+  let session = $state<MobileSession | null>(null)
   let events = $state<LiveLogEvent[]>([])
   let active = $state<Record<string, ActiveManual>>({})
 
   let newProjectName = $state('')
   let newProjectBotoneraId = $state('')
+  let newProjectMode = $state<SessionMode>('live')
   let message = $state('')
   let nowS = $state(0)
   let botoneraInput: HTMLInputElement | undefined = $state()
@@ -66,8 +83,8 @@
   let detailEditorOpen = $state(false)
   let toast = $state('')
   let toastTimer: ReturnType<typeof setTimeout> | undefined
-  let startPerf = 0
-  let startEpoch = 0
+  let hiddenAtEpochMs = $state<number | null>(null)
+  let resumeNotice = $state<{ away_s: number; pauseStart: number | null } | null>(null)
   let wakeLock: { release: () => Promise<void> } | null = null
   let ticker: number | undefined
 
@@ -114,16 +131,35 @@
   onMount(() => {
     loadStored()
     window.addEventListener('keydown', handleKeydown)
+    document.addEventListener('visibilitychange', handleVisibility)
+    window.addEventListener('pagehide', handleHide)
+    window.addEventListener('pageshow', handlePageshow)
+    document.addEventListener('freeze', handleHide as EventListener)
+    document.addEventListener('resume', handleResume as EventListener)
     ticker = window.setInterval(() => {
-      if (status === 'running') nowS = (performance.now() - startPerf) / 1000
+      if (status === 'running') nowS = elapsedAt(Date.now())
     }, 200)
     return () => {
       window.removeEventListener('keydown', handleKeydown)
+      document.removeEventListener('visibilitychange', handleVisibility)
+      window.removeEventListener('pagehide', handleHide)
+      window.removeEventListener('pageshow', handlePageshow)
+      document.removeEventListener('freeze', handleHide as EventListener)
+      document.removeEventListener('resume', handleResume as EventListener)
       if (ticker !== undefined) window.clearInterval(ticker)
       if (toastTimer !== undefined) clearTimeout(toastTimer)
       void releaseWakeLock()
     }
   })
+
+  function handleVisibility() {
+    if (document.visibilityState === 'hidden') handleHide()
+    else handleResume()
+  }
+
+  function handlePageshow(e: PageTransitionEvent) {
+    if (e.persisted || document.visibilityState === 'visible') handleResume()
+  }
 
   function handleKeydown(e: KeyboardEvent) {
     if (view !== 'registro' || status !== 'running') return
@@ -174,14 +210,32 @@
       name: p.name || 'Proyecto',
       botonera_id: p.botonera_id || '',
       created_at: p.created_at || new Date().toISOString(),
-      status: p.status === 'running' || p.status === 'ended' ? p.status : 'idle',
-      session: p.session ?? null,
+      mode: p.mode === 'grabado' ? 'grabado' : 'live',
+      status: p.status === 'running' || p.status === 'paused' || p.status === 'ended' ? p.status : 'idle',
+      session: normalizeSession(p.session, p.mode),
       events: Array.isArray(p.events) ? p.events : [],
       active: p.active ?? {},
     }))
     currentProjectId = data.currentProjectId || ''
+    view = data.view === 'botoneras' || data.view === 'proyectos' || data.view === 'registro'
+      ? data.view
+      : 'proyectos'
+    hiddenAtEpochMs = typeof data.hidden_at_epoch_ms === 'number' ? data.hidden_at_epoch_ms : null
     if (!newProjectBotoneraId && botoneras.length > 0) newProjectBotoneraId = botoneras[0].botonera.id
     restoreCurrentProject()
+    // Si hay una sesión viva, volver siempre al registro al reabrir la PWA.
+    if (status === 'running' || status === 'paused') view = 'registro'
+    handleResume()
+  }
+
+  function normalizeSession(sess: LiveLogSession | MobileSession | null | undefined, projectMode?: SessionMode): MobileSession | null {
+    if (!sess) return null
+    const s = sess as Partial<MobileSession>
+    return {
+      ...(sess as LiveLogSession),
+      mode: s.mode === 'grabado' || s.mode === 'live' ? s.mode : (projectMode === 'grabado' ? 'grabado' : 'live'),
+      pauses: Array.isArray(s.pauses) ? s.pauses : [],
+    }
   }
 
   function migrateLegacy(data: Record<string, unknown>) {
@@ -203,8 +257,9 @@
         name: legacySession?.name || (legacyEvents.length > 0 ? 'Proyecto migrado' : 'Proyecto migrado'),
         botonera_id: botoneras[0]?.botonera.id ?? '',
         created_at: legacySession?.created_at || new Date().toISOString(),
-        status: legacyStatus === 'running' || legacyStatus === 'ended' ? legacyStatus : 'idle',
-        session: legacySession,
+        mode: 'live',
+        status: legacyStatus === 'running' || legacyStatus === 'paused' || legacyStatus === 'ended' ? legacyStatus : 'idle',
+        session: normalizeSession(legacySession, 'live'),
         events: legacyEvents,
         active: legacyActive,
       }
@@ -217,6 +272,7 @@
         name: 'Proyecto migrado',
         botonera_id: botoneras[0].botonera.id,
         created_at: new Date().toISOString(),
+        mode: 'live',
         status: 'idle',
         session: null,
         events: [],
@@ -226,7 +282,8 @@
       currentProjectId = project.id
     }
     restoreCurrentProject()
-    persist()
+    if (status === 'running' || status === 'paused') view = 'registro'
+    handleResume()
   }
 
   function restoreCurrentProject() {
@@ -234,39 +291,199 @@
     if (!proj) {
       botonera = null
       status = 'idle'
+      mode = newProjectMode
       session = null
       events = []
       active = {}
       nowS = 0
+      resumeNotice = null
       return
     }
     botonera = botoneras.find(b => b.botonera.id === proj.botonera_id) ?? null
     status = proj.status
+    mode = proj.mode ?? proj.session?.mode ?? 'live'
     session = proj.session
     events = proj.events
     active = proj.active
     detailEditorOpen = false
-    nowS = status === 'running' && session
-      ? Math.max(0, (Date.now() - session.started_at_epoch_ms) / 1000)
-      : session?.duration_s ?? 0
-    if (status === 'running' && session) {
-      startEpoch = session.started_at_epoch_ms
-      startPerf = performance.now() - (Date.now() - startEpoch) / 1000
-      void requestWakeLock()
-    }
+    resumeNotice = null
+    nowS = status === 'running' || status === 'paused' ? elapsedAt(Date.now()) : session?.duration_s ?? 0
+    if (status === 'running') void requestWakeLock()
   }
 
   function persist() {
     const nextProjects = projects.map(p =>
-      p.id === currentProjectId ? { ...p, status, session, events, active } : p,
+      p.id === currentProjectId ? { ...p, mode, status, session, events, active } : p,
     )
     projects = nextProjects
     try {
-      const data: StoredState = { botoneras, projects, currentProjectId }
+      const data: StoredState = { botoneras, projects, currentProjectId, view, hidden_at_epoch_ms: hiddenAtEpochMs }
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data))
     } catch (e) {
       console.warn('No se pudo guardar el estado local:', e)
     }
+  }
+
+  function setView(next: View) {
+    view = next
+    persist()
+  }
+
+  // Única fuente de verdad del reloj: epochs guardados menos las pausas acumuladas.
+  function totalPausedMs(sess: MobileSession | null, untilEpochMs: number): number {
+    if (!sess || !Array.isArray(sess.pauses)) return 0
+    let total = 0
+    for (const p of sess.pauses) {
+      const floor = Math.max(sess.started_at_epoch_ms, p.start_epoch_ms)
+      const start = Math.min(Math.max(0, floor), untilEpochMs)
+      const end = Math.min(p.end_epoch_ms ?? untilEpochMs, untilEpochMs)
+      if (end > start) total += end - start
+    }
+    return total
+  }
+
+  function elapsedAt(epochMs: number): number {
+    if (!session || !session.started_at_epoch_ms) return 0
+    return Math.max(0, (epochMs - session.started_at_epoch_ms - totalPausedMs(session, epochMs)) / 1000)
+  }
+
+  function recalcOffsets() {
+    events = events.map(ev => {
+      if (typeof ev.press_epoch_ms !== 'number') return ev
+      return {
+        ...ev,
+        press_offset_s: Math.round(elapsedAt(ev.press_epoch_ms) * 1000) / 1000,
+        release_offset_s: typeof ev.release_epoch_ms === 'number'
+          ? Math.round(elapsedAt(ev.release_epoch_ms) * 1000) / 1000
+          : ev.release_offset_s,
+      }
+    })
+    const nextActive: Record<string, ActiveManual> = {}
+    for (const [code, a] of Object.entries(active)) {
+      nextActive[code] = { ...a, press_offset_s: Math.round(elapsedAt(a.press_epoch_ms) * 1000) / 1000 }
+    }
+    active = nextActive
+    nowS = elapsedAt(Date.now())
+  }
+
+  function handleHide() {
+    if (status === 'running' && hiddenAtEpochMs === null) hiddenAtEpochMs = Date.now()
+    persist()
+    void releaseWakeLock()
+  }
+
+  function handleResume() {
+    if (status !== 'running' || !session) {
+      if (hiddenAtEpochMs !== null) {
+        hiddenAtEpochMs = null
+        persist()
+      }
+      return
+    }
+    const now = Date.now()
+    const hiddenAt = hiddenAtEpochMs
+    hiddenAtEpochMs = null
+    if (hiddenAt === null) {
+      nowS = elapsedAt(now)
+      return
+    }
+    const awayMs = Math.max(0, now - hiddenAt)
+    if (awayMs < 1500) {
+      nowS = elapsedAt(now)
+      void requestWakeLock()
+      persist()
+      return
+    }
+    if (mode === 'grabado') {
+      // Pausado por defecto: el hueco no cuenta, pero al volver el tablero queda operativo
+      // de inmediato desde el tiempo congelado (sin obligar a pulsar ningún botón extra).
+      session = {
+        ...session,
+        pauses: [...(session.pauses ?? []), { start_epoch_ms: hiddenAt, end_epoch_ms: now, reason: 'interrupcion' }],
+      }
+      recalcOffsets()
+      resumeNotice = { away_s: Math.round(awayMs / 1000), pauseStart: hiddenAt }
+    } else {
+      // En directo el contador sigue avanzando; el hueco simplemente no tiene eventos.
+      nowS = elapsedAt(now)
+      resumeNotice = { away_s: Math.round(awayMs / 1000), pauseStart: null }
+      showToast(`Vuelta al registro · ${fmtDuration(awayMs / 1000)} sin eventos`)
+    }
+    void requestWakeLock()
+    persist()
+  }
+
+  function dismissResumeNotice() {
+    resumeNotice = null
+    persist()
+  }
+
+  function keepInterruptionTime() {
+    // «El vídeo siguió»: se elimina la pausa de interrupción y se recalculan todos los offsets.
+    const start = resumeNotice?.pauseStart
+    if (start !== null && start !== undefined && session) {
+      session = {
+        ...session,
+        pauses: (session.pauses ?? []).filter(p => !(p.reason === 'interrupcion' && p.start_epoch_ms === start)),
+      }
+      recalcOffsets()
+      showToast('Tiempo de interrupción sumado al reloj')
+    }
+    resumeNotice = null
+    persist()
+  }
+
+  function closeOpenManuals(epochMs: number) {
+    for (const [code, open] of Object.entries(active)) {
+      const btn = botonera?.buttons.find(b => b.code === code)
+      if (btn) {
+        addEvent(btn, elapsedAt(open.press_epoch_ms), elapsedAt(epochMs), open.press_epoch_ms, epochMs, open.detalle_values)
+      }
+    }
+    active = {}
+  }
+
+  function pauseClock() {
+    if (status !== 'running' || !session || mode !== 'grabado') return
+    const now = Date.now()
+    closeOpenManuals(now)
+    session = {
+      ...session,
+      pauses: [...(session.pauses ?? []), { start_epoch_ms: now, end_epoch_ms: null, reason: 'manual' }],
+    }
+    status = 'paused'
+    nowS = elapsedAt(now)
+    resumeNotice = null
+    void releaseWakeLock()
+    persist()
+  }
+
+  function resumeClock() {
+    if (status !== 'paused' || !session) return
+    const now = Date.now()
+    session = {
+      ...session,
+      pauses: (session.pauses ?? []).map(p => p.end_epoch_ms === null ? { ...p, end_epoch_ms: now } : p),
+    }
+    status = 'running'
+    nowS = elapsedAt(now)
+    void requestWakeLock()
+    persist()
+  }
+
+  function finalizeRunningSession() {
+    if (status !== 'running' && status !== 'paused') return
+    const end = Date.now()
+    if (status === 'running') closeOpenManuals(end)
+    if (session) {
+      const pauses = (session.pauses ?? []).map(p => p.end_epoch_ms === null ? { ...p, end_epoch_ms: end } : p)
+      session = { ...session, pauses, ended_at_epoch_ms: end, duration_s: Math.round(elapsedAt(end) * 1000) / 1000 }
+    }
+    status = 'ended'
+    hiddenAtEpochMs = null
+    resumeNotice = null
+    void releaseWakeLock()
+    persist()
   }
 
   async function requestWakeLock() {
@@ -321,6 +538,7 @@
           name: 'Nuevo proyecto',
           botonera_id: imported[0].botonera.id,
           created_at: new Date().toISOString(),
+          mode: newProjectMode,
           status: 'idle',
           session: null,
           events: [],
@@ -360,9 +578,13 @@
     if (currentProjectId === id) {
       currentProjectId = ''
       status = 'idle'
+      mode = newProjectMode
       session = null
       events = []
       active = {}
+      hiddenAtEpochMs = null
+      resumeNotice = null
+      void releaseWakeLock()
     }
     message = `Proyecto "${projects.find(p => p.id === id)?.name ?? 'desconocido'}" borrado.`
     persist()
@@ -373,8 +595,11 @@
   }
 
   function statusLabel(proj: MobileProject): string {
-    if (proj.id === currentProjectId && status === 'running') return 'EN CURSO'
+    if (proj.id === currentProjectId && (status === 'running' || status === 'paused')) {
+      return status === 'paused' ? 'PAUSADA' : 'EN CURSO'
+    }
     if (proj.status === 'running') return 'EN CURSO'
+    if (proj.status === 'paused') return 'PAUSADA'
     if (proj.status === 'ended') return 'FINALIZADA'
     return 'SIN INICIAR'
   }
@@ -387,12 +612,14 @@
       message = 'Selecciona una botonera válida.'
       return
     }
-    if (status === 'running' && !window.confirm('Hay una sesión en curso. ¿Descartarla y crear otro proyecto?')) return
+    const previous = status === 'running' || status === 'paused' ? selectedProject?.name : null
+    finalizeRunningSession()
     const project: MobileProject = {
       id: makeId(),
       name,
       botonera_id: bot.botonera.id,
       created_at: new Date().toISOString(),
+      mode: newProjectMode,
       status: 'idle',
       session: null,
       events: [],
@@ -401,17 +628,19 @@
     projects = [...projects, project]
     currentProjectId = project.id
     botonera = bot
+    mode = newProjectMode
     status = 'idle'
     session = null
     events = []
     active = {}
     nowS = 0
+    hiddenAtEpochMs = null
+    resumeNotice = null
     detailEditorOpen = false
-    view = 'registro'
+    setView('registro')
     newProjectName = ''
     void releaseWakeLock()
-    message = `Proyecto "${name}" creado. Pulsa «Iniciar registro» para empezar el contador.`
-    persist()
+    message = `${previous ? `Sesión de "${previous}" finalizada y guardada. ` : ''}Proyecto "${name}" creado (${mode === 'live' ? 'en directo' : 'grabado'}). Pulsa «Iniciar registro» para empezar el contador.`
   }
 
   function startProject(id: string) {
@@ -423,35 +652,53 @@
       return
     }
     if (proj.events.length > 0 && !window.confirm(`"${proj.name}" ya tiene ${proj.events.length} eventos. ¿Empezar una sesión nueva?`)) return
+    let prefix = ''
+    if (currentProjectId !== id && (status === 'running' || status === 'paused')) {
+      const previous = selectedProject?.name ?? 'anterior'
+      finalizeRunningSession()
+      prefix = `Sesión de "${previous}" finalizada y guardada. `
+    }
+    const chosenMode: SessionMode = proj.mode === 'grabado' ? 'grabado' : 'live'
     currentProjectId = id
     botonera = bot
+    mode = chosenMode
+    projects = projects.map(p => p.id === id ? { ...p, mode: chosenMode } : p)
+    const start = Date.now()
     session = {
       id: makeId(),
       name: proj.name,
       created_at: new Date().toISOString(),
-      started_at_epoch_ms: Date.now(),
+      started_at_epoch_ms: start,
       ended_at_epoch_ms: 0,
       duration_s: 0,
+      mode: chosenMode,
+      pauses: [],
     }
-    startEpoch = session.started_at_epoch_ms
-    startPerf = performance.now()
     events = []
     active = {}
     nowS = 0
+    hiddenAtEpochMs = null
+    resumeNotice = null
     status = 'running'
-    view = 'registro'
+    setView('registro')
     detailEditorOpen = false
-    message = `Proyecto "${proj.name}" iniciado.`
+    message = `${prefix}Proyecto "${proj.name}" iniciado (${chosenMode === 'live' ? 'en directo' : 'grabado'}).`
     void requestWakeLock()
     persist()
   }
 
   function openProject(id: string) {
-    if (status === 'running' && currentProjectId !== id && !window.confirm('Hay una sesión en curso. ¿Abrir otro proyecto?')) return
+    if (currentProjectId !== id && (status === 'running' || status === 'paused')) {
+      const previous = selectedProject?.name ?? 'anterior'
+      const count = events.length
+      finalizeRunningSession()
+      message = `Sesión de "${previous}" finalizada y guardada (${count} eventos). No se ha perdido ningún evento.`
+    } else {
+      message = ''
+    }
     currentProjectId = id
     restoreCurrentProject()
-    view = 'registro'
-    message = ''
+    setView('registro')
   }
 
   function addEvent(
@@ -482,8 +729,8 @@
 
   function press(button: MobileBotoneraButton, detalleValues?: Record<string, string>) {
     if (view !== 'registro' || status !== 'running') return
-    const t = (performance.now() - startPerf) / 1000
     const epoch = Date.now()
+    const t = elapsedAt(epoch)
     const mode: LiveLogMode = button.mode
     if (mode === 'manual') {
       const open = active[button.code]
@@ -505,30 +752,32 @@
   }
 
   function endSession() {
-    if (status !== 'running' || !session) return
-    const t = (performance.now() - startPerf) / 1000
-    for (const [code, open] of Object.entries(active)) {
-      const btn = botonera?.buttons.find(b => b.code === code)
-      if (btn) addEvent(btn, open.press_offset_s, t, open.press_epoch_ms, Date.now(), open.detalle_values)
-    }
-    active = {}
-    session = { ...session, ended_at_epoch_ms: Date.now(), duration_s: Math.round(t * 1000) / 1000 }
-    nowS = t
+    if ((status !== 'running' && status !== 'paused') || !session) return
+    const end = Date.now()
+    closeOpenManuals(end)
+    const pauses = (session.pauses ?? []).map(p => p.end_epoch_ms === null ? { ...p, end_epoch_ms: end } : p)
+    session = { ...session, pauses, ended_at_epoch_ms: end, duration_s: Math.round(elapsedAt(end) * 1000) / 1000 }
+    nowS = elapsedAt(end)
     status = 'ended'
+    hiddenAtEpochMs = null
+    resumeNotice = null
     void releaseWakeLock()
     persist()
   }
 
   function resetCurrentProject() {
     if (!selectedProject) return
-    if (status === 'running' && !window.confirm('Hay una sesión en curso. ¿Descartarla?')) return
+    if ((status === 'running' || status === 'paused') && !window.confirm('Hay una sesión en curso. ¿Descartarla?')) return
     status = 'idle'
     session = null
     events = []
     active = {}
     nowS = 0
+    hiddenAtEpochMs = null
+    resumeNotice = null
     detailEditorOpen = false
     message = ''
+    void releaseWakeLock()
     persist()
   }
 
@@ -647,6 +896,15 @@
     const sec = total % 60
     return `${h > 0 ? `${String(h).padStart(2, '0')}:` : ''}${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}`
   }
+
+  function fmtDuration(s: number): string {
+    const total = Math.max(0, Math.round(s))
+    if (total < 60) return `${total} s`
+    const m = Math.floor(total / 60)
+    const sec = total % 60
+    if (m < 60) return `${m} min${sec > 0 ? ` ${sec} s` : ''}`
+    return `${Math.floor(m / 60)} h ${m % 60} min`
+  }
 </script>
 
 <div class="app">
@@ -656,15 +914,18 @@
       <span class="brand-sub">REGISTRO EN DIRECTO</span>
     </div>
     <nav class="tabs" aria-label="Secciones">
-      <button type="button" class:active={view === 'botoneras'} onclick={() => (view = 'botoneras')}>Botoneras</button>
-      <button type="button" class:active={view === 'proyectos'} onclick={() => (view = 'proyectos')}>Proyectos</button>
-      <button type="button" class:active={view === 'registro'} disabled={!currentProjectId} onclick={() => (view = 'registro')}>Registro</button>
+      <button type="button" class:active={view === 'botoneras'} onclick={() => setView('botoneras')}>Botoneras</button>
+      <button type="button" class:active={view === 'proyectos'} onclick={() => setView('proyectos')}>Proyectos</button>
+      <button type="button" class:active={view === 'registro'} disabled={!currentProjectId} onclick={() => setView('registro')}>Registro</button>
     </nav>
     {#if view === 'registro'}
     <div class="status">
-      {#if status === 'running'}
-        <span class="live-dot"></span>
+      {#if status === 'running' || status === 'paused'}
+        <span class="live-dot" class:paused-dot={status === 'paused'}></span>
         <span class="timer">{fmtTime(nowS)}</span>
+        <span class="badge" class:paused={status === 'paused'}>
+          {status === 'paused' ? 'PAUSADO' : mode === 'live' ? 'EN DIRECTO' : 'GRABADO'}
+        </span>
       {:else if status === 'ended'}
         <span class="timer">{fmtTime(session?.duration_s ?? 0)}</span>
         <span class="badge">FINALIZADA</span>
@@ -685,6 +946,24 @@
 
   {#if message}
     <div class="message" role="status">{message}</div>
+  {/if}
+
+  {#if resumeNotice}
+    <div class="resume-banner" role="status">
+      <span>
+        {#if resumeNotice.pauseStart !== null}
+          Interrupción de {fmtDuration(resumeNotice.away_s)} pausada por defecto (grabado). El tablero ya está activo.
+        {:else}
+          Interrupción de {fmtDuration(resumeNotice.away_s)}: en directo el contador siguió avanzando.
+        {/if}
+      </span>
+      <div class="banner-actions">
+        {#if resumeNotice.pauseStart !== null}
+          <button type="button" onclick={keepInterruptionTime}>El vídeo siguió (sumar hueco)</button>
+        {/if}
+        <button type="button" onclick={dismissResumeNotice}>Entendido</button>
+      </div>
+    </div>
   {/if}
 
   <main class="content">
@@ -720,13 +999,35 @@
         {/if}
       </section>
     {:else if view === 'proyectos'}
+      {#if status === 'running' || status === 'paused'}
+        <div class="active-banner">
+          <div>
+            <strong>Sesión en curso: {selectedProject?.name ?? ''}</strong>
+            <span>{events.length} eventos · {fmtTime(nowS)}{status === 'paused' ? ' · PAUSADA' : ''} · no se ha perdido nada</span>
+          </div>
+          <button class="btn primary" type="button" onclick={() => setView('registro')}>Volver al registro</button>
+        </div>
+      {/if}
       <section class="panel">
         <h1>Crear proyecto</h1>
-        <p>Elige un nombre y una botonera. Al pulsar <strong>Crear proyecto</strong> se abre el registro sin iniciar el contador; pulsa <strong>Iniciar registro</strong> cuando quieras empezar a registrar.</p>
+        <p>Elige nombre, modo y botonera. Al pulsar <strong>Crear proyecto</strong> se abre el registro sin iniciar el contador; pulsa <strong>Iniciar registro</strong> cuando quieras empezar.</p>
         <label class="field">
           <span>Nombre del proyecto</span>
           <input bind:value={newProjectName} placeholder="Partido / sesión" />
         </label>
+        <div class="field">
+          <span>Modo de registro</span>
+          <div class="mode-row">
+            <label class="mode-option" class:selected={newProjectMode === 'live'}>
+              <input type="radio" name="new-mode" value="live" bind:group={newProjectMode} />
+              <span><strong>En directo</strong><small>El reloj sigue aunque cambies de app o se cierre la pantalla; el hueco no registra eventos.</small></span>
+            </label>
+            <label class="mode-option" class:selected={newProjectMode === 'grabado'}>
+              <input type="radio" name="new-mode" value="grabado" bind:group={newProjectMode} />
+              <span><strong>Grabado</strong><small>Una interrupción pausa el reloj por defecto; puedes reanudar, pausar a mano o sumar el hueco si el vídeo siguió.</small></span>
+            </label>
+          </div>
+        </div>
         <label class="field">
           <span>Botonera</span>
           <select bind:value={newProjectBotoneraId}>
@@ -764,7 +1065,7 @@
             <div class="list-row">
               <div>
                 <strong>{proj.name}</strong>
-                <span>{botoneraName(proj.botonera_id)} · {proj.events.length} eventos · {statusLabel(proj)}</span>
+                <span>{botoneraName(proj.botonera_id)} · {proj.events.length} eventos · {proj.mode === 'grabado' ? 'Grabado' : 'Directo'} · {statusLabel(proj)}</span>
               </div>
               <div class="row compact">
                 <button type="button" disabled={!botoneras.some(b => b.botonera.id === proj.botonera_id)} onclick={() => openProject(proj.id)}>Abrir</button>
@@ -782,7 +1083,7 @@
         <section class="setup">
           <h1>Sin proyecto activo</h1>
           <p>Crea un proyecto y asígnale una botonera para empezar a registrar.</p>
-          <button class="btn primary" type="button" onclick={() => (view = 'proyectos')}>Ir a proyectos</button>
+          <button class="btn primary" type="button" onclick={() => setView('proyectos')}>Ir a proyectos</button>
         </section>
       {:else}
         <section class="board" bind:this={boardEl}>
@@ -803,7 +1104,7 @@
           </div>
         </section>
 
-        {#if status === 'running' && recentEvents.length > 0}
+        {#if (status === 'running' || status === 'paused') && recentEvents.length > 0}
           <div class="recent-strip" aria-label="Eventos recientes">
             <span class="recent-label">Recientes<small>toca ★</small></span>
             <div class="recent-list">
@@ -838,19 +1139,26 @@
             {/if}
           </div>
           <div class="footer-actions">
-            {#if status === 'running' && events.length > 0}
+            {#if (status === 'running' || status === 'paused') && events.length > 0}
               <button class="btn fav-last" type="button" onclick={() => toggleFlag(events[events.length - 1])}>★ Último</button>
             {/if}
+            {#if mode === 'grabado' && (status === 'running' || status === 'paused')}
+              {#if status === 'running'}
+                <button class="btn clock" type="button" onclick={pauseClock}>⏸ Pausar reloj</button>
+              {:else}
+                <button class="btn clock resume" type="button" onclick={resumeClock}>▶ Reanudar reloj</button>
+              {/if}
+            {/if}
             <button class="btn ghost" type="button" onclick={() => (detailEditorOpen = true)}>Eventos y detalles</button>
-            {#if status === 'running'}
+            {#if status === 'running' || status === 'paused'}
               <button class="btn danger" type="button" onclick={endSession}>Finalizar sesión</button>
             {:else if status === 'idle'}
               <button class="btn primary" type="button" onclick={() => startProject(currentProjectId)}>Iniciar registro</button>
-              <button class="btn ghost" type="button" onclick={() => (view = 'proyectos')}>Proyectos</button>
+              <button class="btn ghost" type="button" onclick={() => setView('proyectos')}>Proyectos</button>
             {:else}
               <button class="btn primary" type="button" disabled={status !== 'ended'} onclick={exportLog}>Exportar JSON</button>
               <button class="btn ghost" type="button" onclick={resetCurrentProject}>Descartar sesión</button>
-              <button class="btn ghost" type="button" onclick={() => (view = 'proyectos')}>Proyectos</button>
+              <button class="btn ghost" type="button" onclick={() => setView('proyectos')}>Proyectos</button>
             {/if}
           </div>
         </footer>
@@ -937,10 +1245,25 @@
   .tabs button:disabled { opacity: 0.4; }
   .status { display: flex; align-items: center; gap: 8px; }
   .live-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 0 4px rgba(239,68,68,0.18); animation: pulse 1s infinite; }
+  .live-dot.paused-dot { background: #f59e0b; box-shadow: none; animation: none; }
   .timer { font-variant-numeric: tabular-nums; font-size: 20px; font-weight: 700; }
   .badge { font-size: 11px; padding: 3px 7px; border-radius: 999px; background: #1e293b; color: #cbd5e1; }
   .badge.muted { color: #64748b; }
+  .badge.paused { background: #78350f; color: #fde68a; }
   .message { margin: 8px 14px 0; padding: 8px 10px; border-radius: 8px; background: #1e293b; color: #dbeafe; font-size: 13px; }
+  .resume-banner { margin: 8px 14px 0; padding: 8px 12px; border-radius: 8px; background: #1c273c; border: 1px solid #f59e0b; color: #fef3c7; font-size: 13px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .banner-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .banner-actions button { border: 1px solid #b45309; background: #451a03; color: #fde68a; border-radius: 6px; padding: 6px 10px; font-size: 12px; }
+  .active-banner { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border: 1px solid #b91c1c; border-radius: 10px; background: #2a1215; padding: 10px 12px; }
+  .active-banner div { display: flex; flex-direction: column; gap: 2px; }
+  .active-banner strong { font-size: 14px; }
+  .active-banner span { color: #fca5a5; font-size: 12px; }
+  .mode-row { display: flex; gap: 8px; flex-wrap: wrap; }
+  .mode-option { flex: 1 1 180px; display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid #334155; border-radius: 8px; background: #0f172a; cursor: pointer; }
+  .mode-option.selected { border-color: #3b82f6; background: #152544; }
+  .mode-option input { margin-top: 2px; }
+  .mode-option span { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: #e2e8f0; }
+  .mode-option small { font-size: 11px; color: #94a3b8; }
   .toast { position: fixed; top: 10px; right: 12px; z-index: 400; padding: 8px 12px; border-radius: 8px; background: #14213d; border: 1px solid #eab308; color: #fef9c3; font-size: 13px; font-weight: 600; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); pointer-events: none; }
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px; gap: 10px; overflow-y: auto; overflow-x: hidden; }
   .panel { border: 1px solid #1f2937; border-radius: 10px; background: rgba(15, 23, 42, 0.55); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
@@ -978,6 +1301,8 @@
   .btn.danger { background: #7f1d1d; }
   .btn.ghost { background: #1e293b; color: #cbd5e1; }
   .btn.fav-last { background: #a16207; color: #fef9c3; }
+  .btn.clock { background: #b45309; }
+  .btn.clock.resume { background: #047857; }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
   .recent-strip { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .recent-label { font-size: 11px; font-weight: 700; color: #94a3b8; white-space: nowrap; }
