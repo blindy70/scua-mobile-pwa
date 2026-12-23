@@ -374,18 +374,19 @@
     return 'SIN INICIAR'
   }
 
-  function createAndStartProject() {
+  function createProject() {
     const name = newProjectName.trim()
     if (!name || !newProjectBotoneraId) return
-    if (!botoneras.some(b => b.botonera.id === newProjectBotoneraId)) {
+    const bot = botoneras.find(b => b.botonera.id === newProjectBotoneraId) ?? null
+    if (!bot) {
       message = 'Selecciona una botonera válida.'
       return
     }
-    if (status === 'running' && !window.confirm('Hay una sesión en curso. ¿Descartarla y crear otra proyecto?')) return
+    if (status === 'running' && !window.confirm('Hay una sesión en curso. ¿Descartarla y crear otro proyecto?')) return
     const project: MobileProject = {
       id: makeId(),
       name,
-      botonera_id: newProjectBotoneraId,
+      botonera_id: bot.botonera.id,
       created_at: new Date().toISOString(),
       status: 'idle',
       session: null,
@@ -393,9 +394,19 @@
       active: {},
     }
     projects = [...projects, project]
+    currentProjectId = project.id
+    botonera = bot
+    status = 'idle'
+    session = null
+    events = []
+    active = {}
+    nowS = 0
+    detailEditorOpen = false
+    view = 'registro'
     newProjectName = ''
-    message = ''
-    startProject(project.id)
+    void releaseWakeLock()
+    message = `Proyecto "${name}" creado. Pulsa «Iniciar registro» para empezar el contador.`
+    persist()
   }
 
   function startProject(id: string) {
@@ -693,7 +704,7 @@
     {:else if view === 'proyectos'}
       <section class="panel">
         <h1>Crear proyecto</h1>
-        <p>Elige un nombre y una botonera. Al pulsar <strong>Iniciar</strong> se abre el registro con el contador ya en marcha.</p>
+        <p>Elige un nombre y una botonera. Al pulsar <strong>Crear proyecto</strong> se abre el registro sin iniciar el contador; pulsa <strong>Iniciar registro</strong> cuando quieras empezar a registrar.</p>
         <label class="field">
           <span>Nombre del proyecto</span>
           <input bind:value={newProjectName} placeholder="Partido / sesión" />
@@ -711,8 +722,8 @@
           class="btn primary"
           type="button"
           disabled={!newProjectName.trim() || !newProjectBotoneraId}
-          onclick={createAndStartProject}
-        >Iniciar</button>
+          onclick={createProject}
+        >Crear proyecto</button>
         {#if botoneras.length === 0}
           <p class="hint">Primero importa una botonera en la sección “Botoneras”.</p>
         {/if}
@@ -791,6 +802,9 @@
             <button class="btn ghost" type="button" onclick={() => (detailEditorOpen = true)}>Eventos y detalles</button>
             {#if status === 'running'}
               <button class="btn danger" type="button" onclick={endSession}>Finalizar sesión</button>
+            {:else if status === 'idle'}
+              <button class="btn primary" type="button" onclick={() => startProject(currentProjectId)}>Iniciar registro</button>
+              <button class="btn ghost" type="button" onclick={() => (view = 'proyectos')}>Proyectos</button>
             {:else}
               <button class="btn primary" type="button" disabled={status !== 'ended'} onclick={exportLog}>Exportar JSON</button>
               <button class="btn ghost" type="button" onclick={resetCurrentProject}>Descartar sesión</button>

@@ -1,5 +1,5 @@
-const CACHE = 'scua-mobile-v6'
-const SHELL = ['/mobile.html', '/manifest-mobile.webmanifest', '/favicon.png']
+const CACHE = 'scua-mobile-v7'
+const SHELL = ['/mobile.html', '/manifest-mobile.webmanifest', '/favicon.png', '/scua-icon-192.png', '/scua-icon-512.png', '/apple-touch-icon.png']
 
 self.addEventListener('install', (event) => {
   event.waitUntil(caches.open(CACHE).then((cache) => cache.addAll(SHELL)).then(() => self.skipWaiting()))
@@ -20,7 +20,9 @@ self.addEventListener('fetch', (event) => {
     url.pathname === '/mobile.html' ||
     url.pathname === '/manifest-mobile.webmanifest' ||
     url.pathname === '/favicon.png' ||
-    url.pathname === '/logo.png' ||
+    url.pathname === '/scua-icon-192.png' ||
+    url.pathname === '/scua-icon-512.png' ||
+    url.pathname === '/apple-touch-icon.png' ||
     url.pathname === '/sw-mobile.js' ||
     url.pathname.startsWith('/src/mobile/') ||
     url.pathname.startsWith('/assets/')
