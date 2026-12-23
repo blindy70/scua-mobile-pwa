@@ -17,7 +17,7 @@
   import ExportManager from './lib/components/ExportManager.svelte'
   import DrawingOverlay from './lib/components/DrawingOverlay.svelte'
   import EventListPanel from './lib/components/EventListPanel.svelte'
-  import logo from './lib/assets/logo CALIDAD.png'
+  import logo from './lib/assets/Logo CALIDAD.png'
   import type { DrawingStroke } from './lib/types'
   import { videoPath } from './lib/stores/videoStore'
   import { events, filteredEvents, selectedEventIds, selectedFilters, toggleFilter, showFavoritesOnly, clearEventFilters } from './lib/stores/eventStore'

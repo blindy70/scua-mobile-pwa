@@ -1,5 +1,5 @@
 <script lang="ts">
-  import logo from '../assets/logo CALIDAD.png'
+  import logo from '../assets/Logo CALIDAD.png'
 
   const { show, section, onclose }: { show: boolean; section: string; onclose: () => void } = $props()
 

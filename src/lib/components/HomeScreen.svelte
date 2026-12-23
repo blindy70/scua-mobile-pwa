@@ -1,5 +1,5 @@
 <script lang="ts">
-  import logo from '../assets/logo CALIDAD.png'
+  import logo from '../assets/Logo CALIDAD.png'
   import LicenseBanner from './LicenseBanner.svelte'
   import ActivationModal from './ActivationModal.svelte'
   import LicenseManager from './LicenseManager.svelte'
