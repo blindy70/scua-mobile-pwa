@@ -885,7 +885,7 @@
   .badge { font-size: 11px; padding: 3px 7px; border-radius: 999px; background: #1e293b; color: #cbd5e1; }
   .badge.muted { color: #64748b; }
   .message { margin: 8px 14px 0; padding: 8px 10px; border-radius: 8px; background: #1e293b; color: #dbeafe; font-size: 13px; }
-  .content { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px; gap: 10px; overflow: hidden; }
+  .content { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px; gap: 10px; overflow-y: auto; overflow-x: hidden; }
   .panel { border: 1px solid #1f2937; border-radius: 10px; background: rgba(15, 23, 42, 0.55); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   .panel h1 { margin: 0; font-size: 20px; }
   .panel h2 { margin: 0; font-size: 15px; color: #93c5fd; }
@@ -910,7 +910,7 @@
   .board { flex: 1; min-height: 0; position: relative; overflow: hidden; border-radius: 10px; background: rgba(15, 23, 42, 0.55); }
   .board-inner { position: absolute; inset: 0; }
   .board-inner.inactive { pointer-events: none; opacity: 0.75; }
-  .controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 2px; flex-wrap: wrap; }
+  .controls { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 2px calc(8px + env(safe-area-inset-bottom, 0px) + 44px); flex-wrap: wrap; }
   .summary { color: #cbd5e1; font-size: 14px; }
   .rec-text { color: #facc15; }
   .fav-text { color: #fde68a; }

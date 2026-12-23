@@ -18,17 +18,17 @@
   let zoneNames = $derived(parseZoneNames(btn.detalle_zone_names))
   let zoneAtajos = $derived(parseZoneNames(btn.detalle_atajos))
 
-  let badge = $derived(Math.max(18, Math.min(w, h) * 0.32))
-  let badgeFont = $derived(Math.max(6, badge * 0.2))
+  let badge = $derived(Math.max(16, Math.min(w, h) * 0.32))
+  let badgeFont = $derived(Math.max(5, Math.min(badge * 0.22, w * 0.18)))
   let hf = $derived(grid && grid.hasHeader ? 0.18 : 0)
   let nf = $derived(grid && !grid.hasHeader ? 0.22 : 0)
   let cellArea = $derived(grid ? 1 - hf - nf : 1)
   let cellTop = $derived(grid ? hf + nf : 0)
-  let zoneFont = $derived(grid ? Math.max(5, Math.min(w / grid.cols, h * cellArea / grid.rows) * 0.24) : 0)
-  let hdrFont = $derived(grid && hf > 0 ? Math.max(5, h * hf * 0.42) : 0)
-  let baseFont = $derived(Math.max(14, 22 * Math.min(1, Math.min(w, h) / 80)))
-  let topFont = $derived(Math.max(14, Math.min(baseFont + 3, nf * h * 0.55)))
-  let kbdFont = $derived(Math.max(5, 7 * Math.min(1, Math.min(w, h) / 80)))
+  let zoneFont = $derived(grid ? Math.max(4, Math.min(w / grid.cols, h * cellArea / Math.max(1, grid.rows)) * 0.28) : 0)
+  let hdrFont = $derived(grid && hf > 0 ? Math.max(4, Math.min(h * hf * 0.42, w / Math.max(1, grid.cols) * 0.28)) : 0)
+  let baseFont = $derived(Math.max(9, Math.min(22 * Math.min(1, Math.min(w, h) / 80), w * 0.28, h * 0.28)))
+  let topFont = $derived(Math.max(9, Math.min(baseFont + 2, nf * h * 0.55, w * 0.26)))
+  let kbdFont = $derived(Math.max(4, Math.min(7 * Math.min(1, Math.min(w, h) / 80), w * 0.12)))
 </script>
 
 {#if grid}
