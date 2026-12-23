@@ -64,6 +64,8 @@
   let boardW = $state(640)
   let boardH = $state(400)
   let detailEditorOpen = $state(false)
+  let toast = $state('')
+  let toastTimer: ReturnType<typeof setTimeout> | undefined
   let startPerf = 0
   let startEpoch = 0
   let wakeLock: { release: () => Promise<void> } | null = null
@@ -92,6 +94,8 @@
   )
   const eventsWithDetalles = $derived(events.filter(ev => eventDefs(ev).length > 0).length)
   const favoriteCount = $derived(events.filter(ev => ev.flagged === true).length)
+  const recentEvents = $derived(events.slice(-6).reverse())
+  const reversedEvents = $derived(events.slice().reverse())
   const selectedProject = $derived(projects.find(p => p.id === currentProjectId) ?? null)
 
   $effect(() => {
@@ -116,12 +120,13 @@
     return () => {
       window.removeEventListener('keydown', handleKeydown)
       if (ticker !== undefined) window.clearInterval(ticker)
+      if (toastTimer !== undefined) clearTimeout(toastTimer)
       void releaseWakeLock()
     }
   })
 
   function handleKeydown(e: KeyboardEvent) {
-    if (view !== 'registro' || status !== 'running' || detailEditorOpen) return
+    if (view !== 'registro' || status !== 'running') return
     if (e.ctrlKey || e.metaKey || e.altKey) return
     if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLSelectElement) return
     const btn = orderedButtons.find(b => b.atajo === e.key)
@@ -551,9 +556,18 @@
     message = `Log exportado (${events.length} eventos, ${favoriteCount} favoritos, ${withDetalles} con detalles). Pásalo a SCUA en el escritorio.`
   }
 
+  function showToast(text: string) {
+    toast = text
+    if (toastTimer !== undefined) clearTimeout(toastTimer)
+    toastTimer = setTimeout(() => { toast = '' }, 1800)
+  }
+
   function toggleFlag(ev: LiveLogEvent) {
-    events = events.map(e => (e.id === ev.id ? { ...e, flagged: e.flagged !== true } : e))
+    const flagged = ev.flagged !== true
+    events = events.map(e => (e.id === ev.id ? { ...e, flagged } : e))
     persist()
+    try { navigator.vibrate?.(15) } catch {}
+    showToast(`${flagged ? '★' : '☆'} ${ev.code} ${flagged ? 'marcado como favorito' : 'quitado de favoritos'}`)
   }
 
   function asTagButton(b: MobileBotoneraButton): TagButton {
@@ -664,6 +678,10 @@
     </div>
     {/if}
   </header>
+
+  {#if toast}
+    <div class="toast" role="status">{toast}</div>
+  {/if}
 
   {#if message}
     <div class="message" role="status">{message}</div>
@@ -785,6 +803,27 @@
           </div>
         </section>
 
+        {#if status === 'running' && recentEvents.length > 0}
+          <div class="recent-strip" aria-label="Eventos recientes">
+            <span class="recent-label">Recientes<small>toca ★</small></span>
+            <div class="recent-list">
+              {#each recentEvents as ev (ev.id)}
+                <button
+                  class="recent-chip"
+                  class:flagged={ev.flagged === true}
+                  type="button"
+                  title={ev.flagged ? `Quitar favorito: ${ev.code} ${fmtTime(ev.press_offset_s)}` : `Marcar favorito: ${ev.code} ${fmtTime(ev.press_offset_s)}`}
+                  onclick={() => toggleFlag(ev)}
+                >
+                  <span class="recent-star">{ev.flagged ? '★' : '☆'}</span>
+                  <strong>{ev.code}</strong>
+                  <span class="recent-time">{fmtTime(ev.press_offset_s)}</span>
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/if}
+
         <footer class="controls">
           <div class="summary">
             <strong>{selectedProject?.name ?? ''}</strong> · {events.length} eventos
@@ -799,6 +838,9 @@
             {/if}
           </div>
           <div class="footer-actions">
+            {#if status === 'running' && events.length > 0}
+              <button class="btn fav-last" type="button" onclick={() => toggleFlag(events[events.length - 1])}>★ Último</button>
+            {/if}
             <button class="btn ghost" type="button" onclick={() => (detailEditorOpen = true)}>Eventos y detalles</button>
             {#if status === 'running'}
               <button class="btn danger" type="button" onclick={endSession}>Finalizar sesión</button>
@@ -827,15 +869,15 @@
       <header class="sheet-header">
         <div>
           <h2>Eventos y detalles</h2>
-          <p>Marca favoritos y asigna los mismos detalles que en SCUA. Se guardan en el JSON exportado.</p>
+          <p>Más recientes primero. Toca ★ para marcar favoritos; el tablero sigue activo arriba.</p>
         </div>
         <button class="sheet-close" type="button" onclick={() => (detailEditorOpen = false)} aria-label="Cerrar">×</button>
       </header>
       <div class="sheet-body">
-        {#if events.length === 0}
+        {#if reversedEvents.length === 0}
           <p class="empty">Todavía no hay eventos registrados.</p>
         {:else}
-          {#each events as ev (ev.id)}
+          {#each reversedEvents as ev (ev.id)}
             {@const defs = eventDefs(ev)}
             <div class="event-row">
               <div class="event-title">
@@ -899,6 +941,7 @@
   .badge { font-size: 11px; padding: 3px 7px; border-radius: 999px; background: #1e293b; color: #cbd5e1; }
   .badge.muted { color: #64748b; }
   .message { margin: 8px 14px 0; padding: 8px 10px; border-radius: 8px; background: #1e293b; color: #dbeafe; font-size: 13px; }
+  .toast { position: fixed; top: 10px; right: 12px; z-index: 400; padding: 8px 12px; border-radius: 8px; background: #14213d; border: 1px solid #eab308; color: #fef9c3; font-size: 13px; font-weight: 600; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45); pointer-events: none; }
   .content { flex: 1; min-height: 0; display: flex; flex-direction: column; padding: 10px; gap: 10px; overflow-y: auto; overflow-x: hidden; }
   .panel { border: 1px solid #1f2937; border-radius: 10px; background: rgba(15, 23, 42, 0.55); padding: 12px; display: flex; flex-direction: column; gap: 10px; }
   .panel h1 { margin: 0; font-size: 20px; }
@@ -934,10 +977,20 @@
   .btn.primary { background: #dc2626; }
   .btn.danger { background: #7f1d1d; }
   .btn.ghost { background: #1e293b; color: #cbd5e1; }
+  .btn.fav-last { background: #a16207; color: #fef9c3; }
   .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .recent-strip { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .recent-label { font-size: 11px; font-weight: 700; color: #94a3b8; white-space: nowrap; }
+  .recent-label small { display: block; font-size: 10px; font-weight: 400; color: #64748b; }
+  .recent-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; min-width: 0; padding: 2px 0; }
+  .recent-chip { display: inline-flex; align-items: center; gap: 5px; flex: 0 0 auto; min-height: 40px; padding: 0 10px; border: 1px solid #334155; border-radius: 8px; background: #111827; color: #e2e8f0; font-size: 12px; cursor: pointer; }
+  .recent-chip.flagged { border-color: #eab308; background: #2a2209; }
+  .recent-star { font-size: 18px; line-height: 1; color: #64748b; }
+  .recent-chip.flagged .recent-star { color: #facc15; }
+  .recent-time { color: #94a3b8; font-variant-numeric: tabular-nums; font-size: 11px; }
   .hint { color: #64748b; font-size: 12px; }
-  .sheet-backdrop { position: fixed; inset: 0; z-index: 300; background: rgba(2, 6, 23, 0.78); display: flex; align-items: center; justify-content: center; padding: 14px; }
-  .sheet { width: min(900px, 98vw); max-height: 92vh; display: flex; flex-direction: column; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 12px; overflow: hidden; }
+  .sheet-backdrop { position: fixed; inset: 0; z-index: 300; background: transparent; display: flex; align-items: flex-end; justify-content: center; padding: 0; pointer-events: none; }
+  .sheet { width: 100%; max-height: 52vh; display: flex; flex-direction: column; background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-bottom: 0; border-radius: 14px 14px 0 0; box-shadow: 0 -10px 30px rgba(0, 0, 0, 0.6); overflow: hidden; pointer-events: auto; }
   .sheet-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 12px 16px; background: #111827; border-bottom: 1px solid #1f2937; }
   .sheet-header h2 { margin: 0 0 2px; font-size: 18px; }
   .sheet-header p { margin: 0; color: #94a3b8; font-size: 12px; }
@@ -949,7 +1002,8 @@
   .event-title strong { color: #f8fafc; }
   .event-title span { color: #64748b; font-variant-numeric: tabular-nums; }
   .event-title em { color: #c4b5fd; font-size: 11px; font-style: normal; }
-  .star { border: 0; background: transparent; color: #64748b; font-size: 20px; line-height: 1; cursor: pointer; }
+  .star { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; border: 0; border-radius: 8px; background: transparent; color: #64748b; font-size: 22px; line-height: 1; cursor: pointer; }
+  .star:hover { background: #1e293b; }
   .star.on { color: #facc15; }
   .detalle-groups { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
   .detalle-group { display: flex; align-items: flex-start; gap: 8px; flex-wrap: wrap; }

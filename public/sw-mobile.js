@@ -1,4 +1,4 @@
-const CACHE = 'scua-mobile-v7'
+const CACHE = 'scua-mobile-v8'
 const SHELL = ['/mobile.html', '/manifest-mobile.webmanifest', '/favicon.png', '/scua-icon-192.png', '/scua-icon-512.png', '/apple-touch-icon.png']
 
 self.addEventListener('install', (event) => {
